@@ -1,44 +1,27 @@
 # NewsBot
 
-An always-on personal news & discovery agent designed to run on a Mac mini and communicate via **iMessage** — eliminating mindless social media scrolling while keeping high-signal access to breaking news, insider commentary, direct messages, and curated educational content.
+An always-on personal news, Instagram DM relay, and curiosity discovery agent built for a **Mac mini** and delivered via **iMessage** — eliminating mindless social media scrolling while preserving high-signal access to breaking news, insider commentary, DMs, and educational content.
 
-## Core Goals
+## Features (All 3 Phases Implemented)
 
-- **Replace social media feeds (X, Instagram, Reddit)** without losing high-signal, real-time updates from researchers, lab insiders, journalists, and domain experts.
-- **Topic focus**:
-  - Artificial Intelligence (high priority)
-  - Global & local politics
-  - Science & mathematics
-  - Expanding discovery topics (philosophy, biohacking, deep-dive educational content, etc.)
-- **Zero-scroll delivery via iMessage**:
-  - **Morning & Evening Briefs**: Curated, deduplicated summaries of the most important and interesting developments.
-  - **Immediate Breaking Alerts**: Real-time iMessage notifications when major breaking news drops.
-  - **Two-way iMessage harness**: Ask follow-up questions, tune preferences, or request deeper dives directly over iMessage.
+- **Core News & Breaking Alerts (Phase 1)**:
+  - **X / Twitter** (ephemeral Playwright persistent profile with GraphQL timeline interception for chronological Following & curated Lists, VIP insider quotes, and session-expiry alerts).
+  - **Reddit & RSS/Atom** (curated subreddits + local politics, arXiv, science & math feeds).
+  - **Gemini Flash** batch triage & pure-Python embedding StoryCluster deduplication + **Breaking-News Gate** (VIP overrides, corroboration checks, quiet-hours protection).
+  - **Gemini Pro** numbered Morning & Evening iMessage briefs (`[1]..[N]`) + two-way native macOS iMessage chat (`"more on 2"`, `"links 1 3"`, `"less like 4"`, archive search, live source management).
+- **Read-Only Instagram DM Relay (Phase 2)**:
+  - Serialized ephemeral Playwright inbox polling (`direct_v2/inbox`) **without clicking into threads** (zero "Seen" receipts).
+  - Deduplicated iMessage relay bubbles with group-chat filtering and one-text muting (`"mute IG @handle"`).
+- **"You May Find This Interesting" Discovery Brief (Phase 3)**:
+  - Daily midday curiosity brief combining zero-auth **YouTube channel RSS** releases (e.g., 3Blue1Brown, Veritasium), **Hacker News** deep dives, and high-novelty essays/threads across philosophy, science, math, politics, and biohacking.
+  - Tune anytime over iMessage (`"add YouTube @veritasium"`, `"add subreddit biohackers"`, `"more philosophy"`).
 
-## Planned Capabilities & Roadmap
+## Documentation
 
-### Phase 1 — Core Ingestion, Curation & iMessage Briefs
-- Continuous background collection from X and other social/news feeds.
-- Filtering, deduplication, ranking, and summarization tuned to personal interests.
-- Scheduled morning & evening digests + breaking-news interrupt alerts via iMessage on macOS.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System blueprint, data model, Intel Mac mini compatibility notes, and security hygiene.
+- [docs/MAC_MINI_DEPLOY.md](docs/MAC_MINI_DEPLOY.md) — Complete deployment checklist for an always-on Mac mini (including 2014/2015 Intel macOS 12 Monterey setup, dedicated Apple ID, Full Disk Access, `pmset`, Tailscale, and `launchd`).
 
-### Phase 2 — Instagram DM Relay
-- Monitor Instagram Direct Messages and relay incoming messages through iMessage (so there is no need to open the Instagram app).
-
-### Phase 3 — "You May Find This Interesting" Discovery Brief
-- Daily curiosity & learning brief covering politics, philosophy, science, biohacking, and more.
-- Release alerts for favorite educational creators (e.g., YouTube channels like 3Blue1Brown).
-- Feedback loop over iMessage to continuously tune recommendations.
-
-## Runtime Environment
-
-- Target host: Always-on **Mac mini** (macOS, Intel or Apple Silicon) for native iMessage integration and background scheduling.
-
-## Architecture
-
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system blueprint, data model, Intel Mac mini compatibility notes, and phased implementation plan.
-
-## Quickstart (Phase 1)
+## Quickstart
 
 ```bash
 # 1. Install dependencies with uv
@@ -47,21 +30,24 @@ uv sync
 # 2. Interactive setup (writes gitignored .env and config/local.yaml)
 uv run newsbot setup
 
-# 3. Install Playwright browser (use firefox if deploying to an older macOS 12 Mac mini)
+# 3. Install Playwright browser (use firefox if deploying to macOS 12 Intel Mac mini)
 uv run playwright install chromium
 
-# 4. Run preflight checks
+# 4. Run preflight diagnostics
 uv run newsbot doctor
 
-# 5. Sign into your dedicated read-only X account once
+# 5. Sign into your dedicated read-only X account (and optionally Instagram for DM relay)
 uv run newsbot auth x
+uv run newsbot auth ig
 
-# 6. Test a live collection + dry-run brief + local terminal chat
+# 6. Test a live cycle, briefs, IG check, and interactive terminal chat
 uv run newsbot collect
 uv run newsbot brief --dry-run
+uv run newsbot discovery --dry-run
+uv run newsbot check-ig --dry-run
 uv run newsbot chat
 
-# 7. Run continuously (or install as a macOS launchd background daemon)
+# 7. Run continuously or install as a macOS launchd background daemon
 uv run newsbot run
-uv run newsbot install-launchd
+uv run newsbot install-launchd --load-now
 ```

@@ -20,6 +20,10 @@ class UserConfig(BaseModel):
         "High priority on frontier AI lab news, researcher commentary, major global and "
         "local political developments, and notable breakthroughs in science and math."
     )
+    discovery_notes: str = (
+        "Deep educational videos (math, physics, CS, AI), thought-provoking essays on "
+        "politics, philosophy, science, and evidence-based biohacking/health."
+    )
 
     @field_validator("timezone")
     @classmethod
@@ -35,10 +39,12 @@ class UserConfig(BaseModel):
 class ScheduleConfig(BaseModel):
     morning_brief: str = "07:30"
     evening_brief: str = "18:30"
+    discovery_brief: str = "12:30"
     quiet_hours_start: str = "23:00"
     quiet_hours_end: str = "07:00"
     poll_interval_minutes: int = Field(default=15, ge=2, le=180)
     overnight_poll_interval_minutes: int = Field(default=40, ge=5, le=240)
+    ig_poll_interval_minutes: int = Field(default=6, ge=2, le=120)
     imessage_poll_seconds: float = Field(default=2.0, ge=0.5, le=30.0)
 
 
@@ -56,6 +62,12 @@ class BreakingConfig(BaseModel):
     emergency_quiet_hours_score: float = Field(default=9.5, ge=0.0, le=10.0)
     min_corroborating_sources: int = Field(default=2, ge=1)
     corroboration_window_minutes: int = Field(default=30, ge=5, le=180)
+
+
+class DiscoveryConfig(BaseModel):
+    enabled: bool = True
+    max_items_per_brief: int = Field(default=5, ge=1, le=12)
+    min_novelty_score: float = Field(default=6.5, ge=0.0, le=10.0)
 
 
 class BrowserConfig(BaseModel):
@@ -76,6 +88,19 @@ class XCollectorConfig(BaseModel):
     @field_validator("vip_handles")
     @classmethod
     def normalize_handles(cls, handles: list[str]) -> list[str]:
+        return [h.strip().lstrip("@").lower() for h in handles if h.strip()]
+
+
+class InstagramDmConfig(BaseModel):
+    enabled: bool = False
+    relay_group_chats: bool = False
+    relay_during_quiet_hours: bool = False
+    muted_senders: list[str] = Field(default_factory=list)
+    max_threads_to_check: int = Field(default=20, ge=1, le=50)
+
+    @field_validator("muted_senders")
+    @classmethod
+    def normalize_muted(cls, handles: list[str]) -> list[str]:
         return [h.strip().lstrip("@").lower() for h in handles if h.strip()]
 
 
@@ -100,10 +125,44 @@ class RssCollectorConfig(BaseModel):
     feeds: list[RssFeedConfig] = Field(default_factory=list)
 
 
+class YouTubeChannelConfig(BaseModel):
+    name: str
+    channel_id: str
+    topic_hint: str = "discovery"
+
+
+class YouTubeCollectorConfig(BaseModel):
+    enabled: bool = True
+    max_videos_per_channel: int = Field(default=3, ge=1, le=15)
+    channels: list[YouTubeChannelConfig] = Field(
+        default_factory=lambda: [
+            YouTubeChannelConfig(
+                name="3Blue1Brown",
+                channel_id="UCYO_jab_esuFRV4b17AJtAw",
+                topic_hint="science_math",
+            ),
+            YouTubeChannelConfig(
+                name="Veritasium",
+                channel_id="UCHnyfMqiRRG1u-2MsSQLbXA",
+                topic_hint="science_math",
+            ),
+        ]
+    )
+
+
+class HackerNewsCollectorConfig(BaseModel):
+    enabled: bool = True
+    min_score: int = Field(default=120, ge=10)
+    max_stories: int = Field(default=20, ge=1, le=50)
+
+
 class CollectorsConfig(BaseModel):
     x: XCollectorConfig = Field(default_factory=XCollectorConfig)
+    instagram_dm: InstagramDmConfig = Field(default_factory=InstagramDmConfig)
     reddit: RedditCollectorConfig = Field(default_factory=RedditCollectorConfig)
     rss: RssCollectorConfig = Field(default_factory=RssCollectorConfig)
+    youtube: YouTubeCollectorConfig = Field(default_factory=YouTubeCollectorConfig)
+    hackernews: HackerNewsCollectorConfig = Field(default_factory=HackerNewsCollectorConfig)
 
 
 class IMessageConfig(BaseModel):
@@ -123,6 +182,7 @@ class NewsBotConfig(BaseModel):
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     models: ModelsConfig = Field(default_factory=ModelsConfig)
     breaking: BreakingConfig = Field(default_factory=BreakingConfig)
+    discovery: DiscoveryConfig = Field(default_factory=DiscoveryConfig)
     browser: BrowserConfig = Field(default_factory=BrowserConfig)
     topics: dict[str, float] = Field(
         default_factory=lambda: {
@@ -130,7 +190,7 @@ class NewsBotConfig(BaseModel):
             "global_politics": 1.2,
             "local_politics": 1.2,
             "science_math": 1.2,
-            "discovery": 0.8,
+            "discovery": 1.0,
         }
     )
     collectors: CollectorsConfig = Field(default_factory=CollectorsConfig)

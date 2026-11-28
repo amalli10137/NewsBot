@@ -13,14 +13,20 @@ user:
     High priority on frontier AI lab news, researcher commentary, major global and
     local political developments, and notable breakthroughs in science and math.
     Skip celebrity gossip, sports betting, clickbait, and repetitive hot takes.
+  # Curiosity / "You May Find This Interesting" brief guidance
+  discovery_notes: >
+    Deep educational videos (math, physics, CS, AI), thought-provoking essays on
+    politics, philosophy, science, and evidence-based biohacking/health.
 
 schedule:
   morning_brief: "07:30"
   evening_brief: "18:30"
+  discovery_brief: "12:30"
   quiet_hours_start: "23:00"
   quiet_hours_end: "07:00"
   poll_interval_minutes: 15
   overnight_poll_interval_minutes: 40
+  ig_poll_interval_minutes: 6
   imessage_poll_seconds: 2
 
 models:
@@ -37,6 +43,11 @@ breaking:
   min_corroborating_sources: 2
   corroboration_window_minutes: 30
 
+discovery:
+  enabled: true
+  max_items_per_brief: 5
+  min_novelty_score: 6.5
+
 browser:
   # "chromium" (default on modern macOS) or "firefox" (great fallback for older macOS 12 Intel Mac minis)
   engine: "chromium"
@@ -51,7 +62,7 @@ topics:
   global_politics: 1.2
   local_politics: 1.2
   science_math: 1.2
-  discovery: 0.8
+  discovery: 1.0
 
 collectors:
   x:
@@ -62,6 +73,14 @@ collectors:
     max_scrolls: 3
     # Lowercase handles (without @) whose posts get insider boost & preserved quotes
     vip_handles: []
+
+  instagram_dm:
+    # Enable after running `newsbot auth ig`
+    enabled: false
+    relay_group_chats: false
+    relay_during_quiet_hours: false
+    muted_senders: []
+    max_threads_to_check: 20
 
   reddit:
     enabled: true
@@ -84,7 +103,30 @@ collectors:
         url: "https://api.quantamagazine.org/feed/"
         topic_hint: "science_math"
         tier: 2
+      - name: "Astral Codex Ten"
+        url: "https://www.astralcodexten.com/feed"
+        topic_hint: "discovery"
+        tier: 2
       # Add your local city/state news RSS feeds during `newsbot setup`
+
+  youtube:
+    enabled: true
+    max_videos_per_channel: 3
+    channels:
+      - name: "3Blue1Brown"
+        channel_id: "UCYO_jab_esuFRV4b17AJtAw"
+        topic_hint: "science_math"
+      - name: "Veritasium"
+        channel_id: "UCHnyfMqiRRG1u-2MsSQLbXA"
+        topic_hint: "science_math"
+      - name: "Two Minute Papers"
+        channel_id: "UCbfYPyITQ-7l4upoX8nvctg"
+        topic_hint: "ai"
+
+  hackernews:
+    enabled: true
+    min_score: 120
+    max_stories: 20
 
 imessage:
   enabled: true

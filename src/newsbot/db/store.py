@@ -13,6 +13,7 @@ from newsbot.db.models import (
     BriefItem,
     BriefRecord,
     CollectorHealth,
+    InstagramDmMessage,
     ItemAnalysis,
     RawItem,
     StoryCluster,
@@ -193,6 +194,31 @@ CREATE TABLE IF NOT EXISTS kv_state (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS ig_threads (
+    thread_id TEXT PRIMARY KEY,
+    thread_title TEXT NOT NULL DEFAULT '',
+    sender_username TEXT NOT NULL DEFAULT '',
+    is_group INTEGER NOT NULL DEFAULT 0,
+    muted INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ig_messages (
+    thread_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    sender_username TEXT NOT NULL,
+    sender_name TEXT NOT NULL DEFAULT '',
+    thread_title TEXT NOT NULL DEFAULT '',
+    is_group INTEGER NOT NULL DEFAULT 0,
+    item_type TEXT NOT NULL DEFAULT 'text',
+    text TEXT NOT NULL,
+    timestamp_iso TEXT NOT NULL,
+    relayed_at TEXT,
+    PRIMARY KEY (thread_id, item_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ig_messages_ts ON ig_messages(timestamp_iso);
 """
 
 
@@ -573,6 +599,39 @@ class NewsBotStore:
         ).fetchall()
         return [self._row_to_cluster(r) for r in rows]
 
+    def get_discovery_clusters(
+        self,
+        since_hours: int = 36,
+        min_novelty: float = 6.5,
+        limit: int = 18,
+        include_already_briefed: bool = False,
+    ) -> list[StoryCluster]:
+        """Select high-novelty educational, YouTube, and curiosity clusters for the Discovery brief."""
+        cutoff = (datetime.now(UTC) - timedelta(hours=since_hours)).isoformat()
+        brief_filter = "" if include_already_briefed else "AND c.last_brief_id IS NULL"
+        rows = self._conn.execute(
+            f"""
+            SELECT c.*, MAX(a.novelty_score) AS max_novelty,
+                   MAX(CASE WHEN r.source = 'youtube' THEN 1 ELSE 0 END) AS has_youtube
+            FROM story_clusters c
+            JOIN item_analysis a ON a.cluster_id = c.id
+            JOIN raw_items r ON r.id = a.item_id
+            WHERE c.updated_at >= ?
+              AND c.topic != 'noise'
+              {brief_filter}
+              AND (
+                  r.source = 'youtube'
+                  OR c.topic = 'discovery'
+                  OR a.novelty_score >= ?
+              )
+            GROUP BY c.id
+            ORDER BY has_youtube DESC, max_novelty DESC, c.weighted_score DESC
+            LIMIT ?
+            """,
+            (cutoff, min_novelty, limit),
+        ).fetchall()
+        return [self._row_to_cluster(r) for r in rows]
+
     # ── Briefs ────────────────────────────────────────────────────────────────
 
     def save_brief(
@@ -737,9 +796,131 @@ class NewsBotStore:
         ).fetchall()
         return [self._row_to_health(r) for r in rows]
 
+    # ── Instagram DM Relay State ──────────────────────────────────────────────
+
+    def upsert_ig_thread(
+        self,
+        thread_id: str,
+        thread_title: str,
+        sender_username: str,
+        is_group: bool,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO ig_threads(thread_id, thread_title, sender_username, is_group, muted, updated_at)
+            VALUES (?, ?, ?, ?, 0, ?)
+            ON CONFLICT(thread_id) DO UPDATE SET
+                thread_title = excluded.thread_title,
+                sender_username = excluded.sender_username,
+                is_group = excluded.is_group,
+                updated_at = excluded.updated_at
+            """,
+            (thread_id, thread_title, sender_username.lower(), 1 if is_group else 0, utc_now_iso()),
+        )
+        self._conn.commit()
+
+    def is_ig_thread_muted(self, thread_id: str, sender_username: str = "") -> bool:
+        row = self._conn.execute(
+            """
+            SELECT muted FROM ig_threads
+            WHERE thread_id = ?
+               OR (sender_username != '' AND LOWER(sender_username) = LOWER(?))
+            ORDER BY muted DESC
+            LIMIT 1
+            """,
+            (thread_id, sender_username),
+        ).fetchone()
+        return bool(row["muted"]) if row else False
+
+    def set_ig_mute(self, target: str, muted: bool = True) -> int:
+        """Mute/unmute IG threads by thread_id, username, or thread title substring."""
+        clean = target.strip().lstrip("@").lower()
+        cur = self._conn.execute(
+            """
+            UPDATE ig_threads
+            SET muted = ?, updated_at = ?
+            WHERE LOWER(thread_id) = ?
+               OR LOWER(sender_username) = ?
+               OR LOWER(thread_title) LIKE ?
+            """,
+            (1 if muted else 0, utc_now_iso(), clean, clean, f"%{clean}%"),
+        )
+        self._conn.commit()
+        return cur.rowcount
+
+    def record_ig_messages(
+        self,
+        messages: list[InstagramDmMessage],
+        *,
+        mark_relayed: bool = False,
+    ) -> list[InstagramDmMessage]:
+        """Insert unseen IG DM messages and return only the newly discovered ones."""
+        new_msgs: list[InstagramDmMessage] = []
+        relayed_ts = utc_now_iso() if mark_relayed else None
+        cur = self._conn.cursor()
+
+        for msg in messages:
+            self.upsert_ig_thread(
+                msg.thread_id, msg.thread_title, msg.sender_username, msg.is_group
+            )
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO ig_messages (
+                    thread_id, item_id, sender_username, sender_name, thread_title,
+                    is_group, item_type, text, timestamp_iso, relayed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    msg.thread_id,
+                    msg.item_id,
+                    msg.sender_username,
+                    msg.sender_name,
+                    msg.thread_title,
+                    1 if msg.is_group else 0,
+                    msg.item_type,
+                    msg.text,
+                    msg.timestamp_iso,
+                    relayed_ts,
+                ),
+            )
+            if cur.rowcount > 0:
+                new_msgs.append(msg)
+
+        self._conn.commit()
+        return new_msgs
+
+    def mark_ig_messages_relayed(self, keys: list[tuple[str, str]]) -> None:
+        now_iso = utc_now_iso()
+        for thread_id, item_id in keys:
+            self._conn.execute(
+                "UPDATE ig_messages SET relayed_at = ? WHERE thread_id = ? AND item_id = ?",
+                (now_iso, thread_id, item_id),
+            )
+        self._conn.commit()
+
+    def get_recent_ig_messages(self, limit: int = 15) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT thread_id, item_id, sender_username, sender_name, thread_title,
+                   is_group, item_type, text, timestamp_iso, relayed_at
+            FROM ig_messages
+            ORDER BY timestamp_iso DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def get_stats(self) -> dict[str, int]:
         counts = {}
-        for table in ("raw_items", "item_analysis", "story_clusters", "briefs", "feedback_events"):
+        for table in (
+            "raw_items",
+            "item_analysis",
+            "story_clusters",
+            "briefs",
+            "feedback_events",
+            "ig_messages",
+        ):
             row = self._conn.execute(f"SELECT COUNT(*) AS c FROM {table}").fetchone()
             counts[table] = int(row["c"]) if row else 0
         return counts

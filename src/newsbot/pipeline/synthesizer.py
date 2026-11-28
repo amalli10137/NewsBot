@@ -51,6 +51,18 @@ Rules:
 - Preserve the exact `cluster_id` from the input for every selected item.
 """
 
+DISCOVERY_SYSTEM_PROMPT = """You are NewsBot's curiosity curator writing the daily "You May Find This Interesting" iMessage brief.
+Your reader wants intellectually rich, rabbit-hole-worthy discoveries across mathematics, science, AI,
+philosophy, politics, and evidence-based biohacking — including new releases from favorite educational
+YouTube creators (like 3Blue1Brown or Veritasium).
+
+Rules:
+- Pick up to the requested number of genuinely fascinating items (never pad with generic fluff).
+- Always highlight new YouTube releases from subscribed educational channels when present!
+- For each item, write a crisp 1-2 sentence hook explaining *why* it's intellectually compelling or worth watching/reading.
+- Preserve the exact `cluster_id` from the input for every selected item.
+"""
+
 
 class BriefSynthesizer:
     """Builds, formats, and stores numbered morning/evening/on-demand briefs."""
@@ -107,6 +119,97 @@ class BriefSynthesizer:
         brief_id = self.store.save_brief(brief_type, rendered_text, brief_items)
         logger.info("Generated %s brief #%d with %d items", brief_type, brief_id, len(brief_items))
         return brief_id, rendered_text
+
+    async def generate_discovery_brief(
+        self,
+        since_hours: int = 36,
+        include_already_briefed: bool = False,
+    ) -> tuple[int, str] | None:
+        """Synthesize the daily 'You May Find This Interesting' curiosity & YouTube brief."""
+        if not self.cfg.discovery.enabled:
+            return None
+
+        clusters = self.store.get_discovery_clusters(
+            since_hours=since_hours,
+            min_novelty=self.cfg.discovery.min_novelty_score,
+            limit=18,
+            include_already_briefed=include_already_briefed,
+        )
+        if not clusters:
+            logger.info("No eligible discovery clusters found")
+            return None
+
+        cluster_payload = [self._serialize_cluster(c) for c in clusters]
+        recent_feedback = self.store.get_recent_feedback(limit=15)
+        feedback_block = "\n".join(f"- {f}" for f in recent_feedback) if recent_feedback else "(none)"
+
+        prompt = (
+            f"Max items to select: {self.cfg.discovery.max_items_per_brief}\n"
+            f"Discovery interests: {self.cfg.user.discovery_notes}\n"
+            f"Recent preference feedback:\n{feedback_block}\n\n"
+            f"Candidate discovery items & YouTube drops:\n{json.dumps(cluster_payload, ensure_ascii=False)}"
+        )
+
+        synth = await self.llm.generate_json(
+            model=self.cfg.models.brief_model,
+            prompt=prompt,
+            schema_model=SynthesizedBriefSchema,
+            system_instruction=DISCOVERY_SYSTEM_PROMPT,
+        )
+        if not synth.items:
+            return None
+
+        rendered_text, brief_items = self._render_discovery_brief(synth, clusters)
+        brief_id = self.store.save_brief("discovery", rendered_text, brief_items)
+        logger.info("Generated discovery brief #%d with %d items", brief_id, len(brief_items))
+        return brief_id, rendered_text
+
+    def _render_discovery_brief(
+        self,
+        synth: SynthesizedBriefSchema,
+        clusters: list[StoryCluster],
+    ) -> tuple[str, list[BriefItem]]:
+        now = datetime.now(self.cfg.user.tzinfo)
+        header = f"✨ You May Find This Interesting — {now.strftime('%a %b %-d')}"
+        lines = [header]
+        if synth.opening_line.strip():
+            lines.append(synth.opening_line.strip())
+        lines.append("")
+
+        valid_cluster_ids = {c.id for c in clusters}
+        brief_items: list[BriefItem] = []
+
+        for idx, si in enumerate(synth.items[: self.cfg.discovery.max_items_per_brief], start=1):
+            cid = si.cluster_id if si.cluster_id in valid_cluster_ids else None
+            urls: list[str] = []
+            is_yt = False
+            if cid is not None:
+                for raw, _ in self.store.get_cluster_items(cid):
+                    if raw.source == "youtube":
+                        is_yt = True
+                    if raw.canonical_url and raw.canonical_url not in urls:
+                        urls.append(raw.canonical_url)
+
+            prefix = "🎬 " if is_yt else ""
+            entry = f"[{idx}] {prefix}{si.headline} — {si.summary}"
+            if urls:
+                entry += f"\n    {urls[0]}"
+            lines.append(entry)
+
+            brief_items.append(
+                BriefItem(
+                    item_number=idx,
+                    cluster_id=cid,
+                    topic="discovery",
+                    headline=si.headline,
+                    summary=si.summary,
+                    urls=urls[:5],
+                )
+            )
+
+        lines.append("")
+        lines.append('Reply with a number to explore further, or tune anytime (e.g. "add YouTube @veritasium", "more philosophy").')
+        return "\n".join(lines), brief_items
 
     def _serialize_cluster(self, cluster: StoryCluster) -> dict:
         items = self.store.get_cluster_items(cluster.id)[:5]

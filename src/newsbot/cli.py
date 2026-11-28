@@ -1,4 +1,4 @@
-"""NewsBot CLI: interactive setup wizard, doctor diagnostics, browser auth, chat, and daemon runner."""
+"""NewsBot CLI: interactive setup wizard, doctor diagnostics, browser auth, IG DM check, discovery, chat, and daemon."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from newsbot.utils.logging import setup_logging
 
 app = typer.Typer(
     name="newsbot",
-    help="Always-on personal Mac mini news & discovery agent delivered via iMessage.",
+    help="Always-on personal Mac mini news, IG DM relay & discovery agent delivered via iMessage.",
     no_args_is_help=True,
 )
 console = Console()
@@ -53,9 +53,18 @@ def setup(
     config_path: str = typer.Option("config/local.yaml", help="Destination YAML config path."),
 ) -> None:
     """Interactive setup wizard — writes gitignored .env and config/local.yaml."""
-    console.print(Panel.fit("[bold cyan]NewsBot Interactive Setup[/bold cyan]\nAll personal details are saved locally to gitignored .env and config/local.yaml."))
+    console.print(
+        Panel.fit(
+            "[bold cyan]NewsBot Interactive Setup[/bold cyan]\n"
+            "All personal details are saved locally to gitignored .env and config/local.yaml."
+        )
+    )
 
-    existing = load_config(config_path) if Path(config_path).exists() else load_config("config/example.yaml")
+    existing = (
+        load_config(config_path)
+        if Path(config_path).exists()
+        else load_config("config/example.yaml")
+    )
 
     api_key_default = existing.gemini_api_key or ""
     api_key = Prompt.ask(
@@ -73,8 +82,23 @@ def setup(
         "Local city / state for local politics coverage",
         default=existing.user.local_region,
     )
-    morning_brief = Prompt.ask("Morning brief time (HH:MM, 24h)", default=existing.schedule.morning_brief)
-    evening_brief = Prompt.ask("Evening brief time (HH:MM, 24h)", default=existing.schedule.evening_brief)
+    morning_brief = Prompt.ask(
+        "Morning brief time (HH:MM, 24h)", default=existing.schedule.morning_brief
+    )
+    evening_brief = Prompt.ask(
+        "Evening brief time (HH:MM, 24h)", default=existing.schedule.evening_brief
+    )
+    discovery_enabled = Confirm.ask(
+        "Enable daily 'You May Find This Interesting' discovery & YouTube brief?",
+        default=existing.discovery.enabled,
+    )
+    discovery_brief = existing.schedule.discovery_brief
+    if discovery_enabled:
+        discovery_brief = Prompt.ask(
+            "Daily discovery brief time (HH:MM, 24h)",
+            default=existing.schedule.discovery_brief,
+        )
+
     quiet_start = Prompt.ask("Quiet hours start (HH:MM)", default=existing.schedule.quiet_hours_start)
     quiet_end = Prompt.ask("Quiet hours end (HH:MM)", default=existing.schedule.quiet_hours_end)
 
@@ -86,6 +110,11 @@ def setup(
     dry_run = Confirm.ask(
         "Start in iMessage dry-run mode (print briefs to terminal instead of Messages.app)?",
         default=True,
+    )
+
+    ig_enabled = Confirm.ask(
+        "Enable read-only Instagram DM relay (you will sign in with `newsbot auth ig`)?",
+        default=existing.collectors.instagram_dm.enabled,
     )
 
     vip_raw = Prompt.ask(
@@ -111,10 +140,13 @@ def setup(
     cfg.user.local_region = local_region.strip()
     cfg.schedule.morning_brief = morning_brief.strip()
     cfg.schedule.evening_brief = evening_brief.strip()
+    cfg.schedule.discovery_brief = discovery_brief.strip()
     cfg.schedule.quiet_hours_start = quiet_start.strip()
     cfg.schedule.quiet_hours_end = quiet_end.strip()
+    cfg.discovery.enabled = discovery_enabled
     cfg.browser.engine = engine  # type: ignore[assignment]
     cfg.imessage.dry_run = dry_run
+    cfg.collectors.instagram_dm.enabled = ig_enabled
     cfg.collectors.x.vip_handles = [
         h.strip().lstrip("@").lower() for h in vip_raw.split(",") if h.strip()
     ]
@@ -138,10 +170,12 @@ def setup(
     console.print(f"\n[green]✓[/green] Wrote secrets to [bold]{env_path}[/bold] (chmod 600)")
     console.print(f"[green]✓[/green] Wrote personal config to [bold]{saved_cfg}[/bold]")
     console.print("\nNext steps:")
-    console.print("  1. Install browser binaries: [cyan]uv run playwright install " + engine + "[/cyan]")
+    console.print(f"  1. Install browser binaries: [cyan]uv run playwright install {engine}[/cyan]")
     console.print("  2. Run diagnostics:          [cyan]uv run newsbot doctor[/cyan]")
     console.print("  3. Sign into read-only X:    [cyan]uv run newsbot auth x[/cyan]")
-    console.print("  4. Test a live cycle:        [cyan]uv run newsbot collect && uv run newsbot brief --dry-run[/cyan]")
+    if ig_enabled:
+        console.print("  4. Sign into Instagram DMs:  [cyan]uv run newsbot auth ig[/cyan]")
+    console.print("  5. Test a live cycle:        [cyan]uv run newsbot collect && uv run newsbot brief --dry-run[/cyan]")
 
 
 @app.command()
@@ -156,28 +190,42 @@ def doctor(
     table.add_column("Details")
 
     mac_ver = platform.mac_ver()[0] or platform.system()
-    table.add_row("System", "[green]OK[/green]", f"macOS {mac_ver} ({platform.machine()}) / Python {platform.python_version()}")
+    table.add_row(
+        "System",
+        "[green]OK[/green]",
+        f"macOS {mac_ver} ({platform.machine()}) / Python {platform.python_version()}",
+    )
     table.add_row(
         "Config file",
         "[green]OK[/green]" if cfg.config_path.exists() else "[yellow]TEMPLATE[/yellow]",
-        str(cfg.config_path) if cfg.config_path.exists() else "Using config/example.yaml — run `newsbot setup`",
+        str(cfg.config_path)
+        if cfg.config_path.exists()
+        else "Using config/example.yaml — run `newsbot setup`",
     )
     table.add_row(
         "Gemini API key",
         "[green]OK[/green]" if cfg.gemini_api_key else "[red]MISSING[/red]",
-        "Configured in environment/.env" if cfg.gemini_api_key else "Set GEMINI_API_KEY via `newsbot setup`",
+        "Configured in environment/.env"
+        if cfg.gemini_api_key
+        else "Set GEMINI_API_KEY via `newsbot setup`",
     )
 
     try:
         store = NewsBotStore(cfg.db_path)
         stats = store.get_stats()
-        table.add_row("SQLite WAL DB", "[green]OK[/green]", f"{cfg.db_path} ({stats['raw_items']} items, {stats['story_clusters']} clusters)")
+        table.add_row(
+            "SQLite WAL DB",
+            "[green]OK[/green]",
+            f"{cfg.db_path} ({stats['raw_items']} items, {stats['story_clusters']} clusters, {stats['ig_messages']} IG DMs)",
+        )
     except Exception as exc:
         table.add_row("SQLite WAL DB", "[red]FAIL[/red]", str(exc))
         store = None
 
     if store:
-        reader = IMessageReader(cfg.imessage.resolved_chat_db_path, cfg.user.imessage_handle, store)
+        reader = IMessageReader(
+            cfg.imessage.resolved_chat_db_path, cfg.user.imessage_handle, store
+        )
         ok, msg = reader.check_access()
         table.add_row("iMessage chat.db", "[green]OK[/green]" if ok else "[yellow]WARN[/yellow]", msg)
         store.close()
@@ -193,13 +241,26 @@ def doctor(
     pw_msg = ""
     try:
         import playwright  # noqa: F401
+
         pw_ok = True
-        pw_msg = f"engine={cfg.browser.engine}, profile={cfg.browser.x_profile_dir}"
+        pw_msg = f"engine={cfg.browser.engine}, x_profile={cfg.browser.x_profile_dir}"
         if cfg.browser.executable_path:
             pw_msg += f", exec={cfg.browser.executable_path}"
     except Exception as exc:
         pw_msg = str(exc)
     table.add_row("Playwright", "[green]OK[/green]" if pw_ok else "[red]FAIL[/red]", pw_msg)
+
+    ig_profile_exists = Path(cfg.browser.ig_profile_dir).exists()
+    table.add_row(
+        "Instagram DM Relay",
+        "[green]ENABLED[/green]" if cfg.collectors.instagram_dm.enabled else "[dim]OFF[/dim]",
+        f"profile={'present' if ig_profile_exists else 'not logged in yet'} ({cfg.browser.ig_profile_dir})",
+    )
+    table.add_row(
+        "Discovery & YouTube",
+        "[green]ENABLED[/green]" if cfg.discovery.enabled else "[dim]OFF[/dim]",
+        f"daily @ {cfg.schedule.discovery_brief}, {len(cfg.collectors.youtube.channels)} YouTube channel(s)",
+    )
 
     console.print(table)
 
@@ -209,28 +270,39 @@ def auth(
     platform_name: str = typer.Argument(..., help="Platform to authenticate: 'x' or 'ig'."),
     config_path: str | None = typer.Option(None, help="Path to config YAML."),
 ) -> None:
-    """Open a headed persistent Playwright window to sign into your dedicated X (or IG) account."""
+    """Open a headed persistent Playwright window to sign into your dedicated X or Instagram account."""
     target = platform_name.strip().lower()
     if target not in ("x", "ig"):
         raise typer.BadParameter("Platform must be 'x' or 'ig'.")
 
     cfg = load_config(config_path)
     profile_dir = cfg.browser.x_profile_dir if target == "x" else cfg.browser.ig_profile_dir
-    start_url = "https://x.com/i/flow/login" if target == "x" else "https://www.instagram.com/accounts/login/"
+    start_url = (
+        "https://x.com/i/flow/login"
+        if target == "x"
+        else "https://www.instagram.com/accounts/login/"
+    )
 
     async def _interactive_login() -> None:
-        console.print(f"[cyan]Opening persistent {cfg.browser.engine} window at {start_url}...[/cyan]")
-        console.print("Sign in inside the browser window, verify your feed loads, then return here and press Enter.")
+        console.print(
+            f"[cyan]Opening persistent {cfg.browser.engine} window at {start_url}...[/cyan]"
+        )
+        console.print(
+            "Sign in inside the browser window, verify your feed/inbox loads, then return here and press Enter."
+        )
         async with open_persistent_browser(cfg.browser, profile_dir, headless=False) as context:
             page = context.pages[0] if context.pages else await context.new_page()
             await page.goto(start_url, wait_until="domcontentloaded")
-            await asyncio.to_thread(input, "\nPress Enter once you are signed in to save the session and close the browser... ")
+            await asyncio.to_thread(
+                input,
+                "\nPress Enter once you are signed in to save the session and close the browser... ",
+            )
 
     asyncio.run(_interactive_login())
 
-    # Clear auth_expired status in SQLite so daemon resumes polling immediately
+    collector_key = "x" if target == "x" else "instagram_dm"
     store = NewsBotStore(cfg.db_path)
-    store.record_collector_run(target, status="ok")
+    store.record_collector_run(collector_key, status="ok")
     store.close()
     console.print(f"[green]✓[/green] Saved persistent session for '{target}' in {profile_dir}")
 
@@ -238,10 +310,12 @@ def auth(
 @app.command()
 def collect(
     config_path: str | None = typer.Option(None, help="Path to config YAML."),
-    no_breaking: bool = typer.Option(False, help="Skip sending breaking alerts during this manual run."),
+    no_breaking: bool = typer.Option(
+        False, help="Skip sending breaking alerts during this manual run."
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
-    """Run one collection, Gemini Flash triage, clustering, and breaking-news pass."""
+    """Run one collection (X, Reddit, RSS, YouTube, HN), Gemini Flash triage, and breaking-news pass."""
     setup_logging(level=logging.DEBUG if verbose else logging.INFO)
     cfg = load_config(config_path)
     daemon = NewsBotDaemon(cfg)
@@ -252,15 +326,39 @@ def collect(
         daemon.close()
 
 
+@app.command("check-ig")
+def check_ig(
+    config_path: str | None = typer.Option(None, help="Path to config YAML."),
+    dry_run: bool = typer.Option(False, help="Print relays to terminal instead of sending via iMessage."),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Run one read-only Instagram DM inbox check and relay unseen messages."""
+    setup_logging(level=logging.DEBUG if verbose else logging.INFO)
+    cfg = load_config(config_path)
+    cfg.collectors.instagram_dm.enabled = True
+    if dry_run:
+        cfg.imessage.dry_run = True
+    daemon = NewsBotDaemon(cfg)
+    try:
+        res = asyncio.run(daemon.run_ig_dm_relay_once())
+        console.print(f"[green]✓[/green] Instagram DM check complete: {res}")
+    finally:
+        daemon.close()
+
+
 @app.command()
 def brief(
-    brief_type: str = typer.Option("on_demand", help="morning, evening, or on_demand"),
+    brief_type: str = typer.Option("on_demand", help="morning, evening, discovery, or on_demand"),
     since_hours: int = typer.Option(18, help="Lookback window in hours."),
-    include_briefed: bool = typer.Option(False, help="Include clusters already covered in an earlier brief."),
-    dry_run: bool = typer.Option(False, help="Print to terminal instead of sending via iMessage."),
+    include_briefed: bool = typer.Option(
+        False, help="Include clusters already covered in an earlier brief."
+    ),
+    dry_run: bool = typer.Option(
+        False, help="Print to terminal instead of sending via iMessage."
+    ),
     config_path: str | None = typer.Option(None, help="Path to config YAML."),
 ) -> None:
-    """Synthesize and send (or preview) a news brief immediately."""
+    """Synthesize and send (or preview) a news or discovery brief immediately."""
     setup_logging()
     cfg = load_config(config_path)
     if dry_run:
@@ -275,9 +373,28 @@ def brief(
             )
         )
         if not text:
-            console.print("[yellow]No eligible story clusters found yet. Run `newsbot collect` first.[/yellow]")
+            console.print(
+                "[yellow]No eligible story clusters found yet. Run `newsbot collect` first.[/yellow]"
+            )
     finally:
         daemon.close()
+
+
+@app.command()
+def discovery(
+    since_hours: int = typer.Option(36, help="Lookback window in hours."),
+    include_briefed: bool = typer.Option(False, help="Include items already briefed."),
+    dry_run: bool = typer.Option(False, help="Print to terminal instead of sending via iMessage."),
+    config_path: str | None = typer.Option(None, help="Path to config YAML."),
+) -> None:
+    """Generate and send (or preview) the 'You May Find This Interesting' discovery brief."""
+    brief(
+        brief_type="discovery",
+        since_hours=since_hours,
+        include_briefed=include_briefed,
+        dry_run=dry_run,
+        config_path=config_path,
+    )
 
 
 @app.command()
@@ -292,7 +409,12 @@ def chat(
     synthesizer = BriefSynthesizer(cfg, store, llm)
     agent = ChatAgent(cfg, store, llm, synthesizer)
 
-    console.print(Panel.fit("[bold cyan]NewsBot Interactive Terminal Chat[/bold cyan]\nType your message (or 'quit' to exit). Try: 'status', 'more on 1', 'search AI', or 'less crypto'."))
+    console.print(
+        Panel.fit(
+            "[bold cyan]NewsBot Interactive Terminal Chat[/bold cyan]\n"
+            "Type your message (or 'quit' to exit). Try: 'status', 'more on 1', 'add YouTube @3blue1brown', or 'mute IG @spam'."
+        )
+    )
     try:
         while True:
             try:

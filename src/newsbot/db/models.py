@@ -84,3 +84,16 @@ class CollectorHealth(BaseModel):
     consecutive_failures: int = 0
     status: str = "never_run"  # "ok", "error", "auth_expired", "never_run"
     last_error: str | None = None
+
+
+class InstagramDmMessage(BaseModel):
+    thread_id: str
+    item_id: str
+    sender_username: str
+    sender_name: str = ""
+    thread_title: str = ""
+    is_group: bool = False
+    item_type: str = "text"  # "text", "media", "reel_share", "link", "voice_media", etc.
+    text: str
+    timestamp_iso: str = Field(default_factory=utc_now_iso)
+    relayed_at: str | None = None
