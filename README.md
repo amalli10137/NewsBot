@@ -32,4 +32,8 @@ An always-on personal news & discovery agent designed to run on a Mac mini and c
 
 ## Runtime Environment
 
-- Target host: Always-on **Mac mini** (macOS) for native iMessage integration and background scheduling.
+- Target host: Always-on **Mac mini** (macOS, Intel or Apple Silicon) for native iMessage integration and background scheduling.
+
+## Architecture
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system blueprint, data model, Intel Mac mini compatibility notes, and phased implementation plan.
