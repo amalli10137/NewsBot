@@ -1,0 +1,796 @@
+"""SQLite WAL repository for NewsBot with FTS5 full-text and pure-Python vector search."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from newsbot.db.models import (
+    BriefItem,
+    BriefRecord,
+    CollectorHealth,
+    ItemAnalysis,
+    RawItem,
+    StoryCluster,
+    utc_now_iso,
+)
+from newsbot.db.vectors import blend_centroid, cosine_similarity, pack_embedding, unpack_embedding
+
+TRACKING_QUERY_PARAMS = {
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "ref",
+    "ref_src",
+    "s",
+    "t",
+    "fbclid",
+    "gclid",
+}
+
+
+def canonicalize_url(url: str) -> str:
+    """Normalize a URL by stripping common tracking query params and fragments."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        filtered_qs = [
+            (k, v)
+            for k, v in parse_qsl(parts.query, keep_blank_values=False)
+            if k.lower() not in TRACKING_QUERY_PARAMS
+        ]
+        clean_path = parts.path.rstrip("/") or "/"
+        return urlunsplit(
+            (
+                parts.scheme.lower(),
+                parts.netloc.lower(),
+                clean_path,
+                urlencode(filtered_qs),
+                "",
+            )
+        )
+    except Exception:
+        return raw
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS raw_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    canonical_url TEXT NOT NULL DEFAULT '',
+    author_handle TEXT NOT NULL DEFAULT '',
+    author_name TEXT NOT NULL DEFAULT '',
+    published_at TEXT NOT NULL,
+    text TEXT NOT NULL,
+    quoted_text TEXT NOT NULL DEFAULT '',
+    engagement_json TEXT NOT NULL DEFAULT '{}',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    is_vip INTEGER NOT NULL DEFAULT 0,
+    ingested_at TEXT NOT NULL,
+    UNIQUE(source, external_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_raw_items_ingested ON raw_items(ingested_at);
+CREATE INDEX IF NOT EXISTS idx_raw_items_canonical_url ON raw_items(canonical_url);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS raw_items_fts USING fts5(
+    text,
+    quoted_text,
+    author_handle,
+    author_name,
+    content='raw_items',
+    content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS raw_items_ai AFTER INSERT ON raw_items BEGIN
+    INSERT INTO raw_items_fts(rowid, text, quoted_text, author_handle, author_name)
+    VALUES (new.id, new.text, new.quoted_text, new.author_handle, new.author_name);
+END;
+
+CREATE TRIGGER IF NOT EXISTS raw_items_ad AFTER DELETE ON raw_items BEGIN
+    INSERT INTO raw_items_fts(raw_items_fts, rowid, text, quoted_text, author_handle, author_name)
+    VALUES ('delete', old.id, old.text, old.quoted_text, old.author_handle, old.author_name);
+END;
+
+CREATE TABLE IF NOT EXISTS story_clusters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    headline TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    max_importance REAL NOT NULL DEFAULT 0.0,
+    max_breaking REAL NOT NULL DEFAULT 0.0,
+    weighted_score REAL NOT NULL DEFAULT 0.0,
+    source_count INTEGER NOT NULL DEFAULT 1,
+    unique_authors INTEGER NOT NULL DEFAULT 1,
+    has_vip_source INTEGER NOT NULL DEFAULT 0,
+    centroid BLOB,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    alerted_at TEXT,
+    last_brief_id INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_story_clusters_updated ON story_clusters(updated_at);
+CREATE INDEX IF NOT EXISTS idx_story_clusters_topic ON story_clusters(topic);
+
+CREATE TABLE IF NOT EXISTS item_analysis (
+    item_id INTEGER PRIMARY KEY REFERENCES raw_items(id) ON DELETE CASCADE,
+    topic TEXT NOT NULL,
+    importance_score REAL NOT NULL,
+    breaking_score REAL NOT NULL,
+    novelty_score REAL NOT NULL,
+    one_line_summary TEXT NOT NULL,
+    why_it_matters TEXT NOT NULL DEFAULT '',
+    insider_quote TEXT NOT NULL DEFAULT '',
+    event_label TEXT NOT NULL DEFAULT '',
+    cluster_id INTEGER REFERENCES story_clusters(id) ON DELETE SET NULL,
+    embedding BLOB,
+    analyzed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_item_analysis_cluster ON item_analysis(cluster_id);
+
+CREATE TABLE IF NOT EXISTS briefs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    brief_type TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    content_text TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS brief_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    brief_id INTEGER NOT NULL REFERENCES briefs(id) ON DELETE CASCADE,
+    item_number INTEGER NOT NULL,
+    cluster_id INTEGER REFERENCES story_clusters(id) ON DELETE SET NULL,
+    topic TEXT NOT NULL,
+    headline TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    urls_json TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE INDEX IF NOT EXISTS idx_brief_items_brief ON brief_items(brief_id, item_number);
+
+CREATE TABLE IF NOT EXISTS imessage_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    direction TEXT NOT NULL, -- 'in' or 'out'
+    handle TEXT NOT NULL,
+    text TEXT NOT NULL,
+    interaction_id TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS feedback_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL DEFAULT 'general',
+    note TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS collector_health (
+    collector_name TEXT PRIMARY KEY,
+    last_run_at TEXT,
+    last_success_at TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'never_run',
+    last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS kv_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+class NewsBotStore:
+    """Thread/async-safe SQLite WAL store for NewsBot."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        self._conn.executescript(SCHEMA_SQL)
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    # ── KV state ──────────────────────────────────────────────────────────────
+
+    def get_kv(self, key: str, default: str | None = None) -> str | None:
+        row = self._conn.execute("SELECT value FROM kv_state WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    def set_kv(self, key: str, value: str) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO kv_state(key, value, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (key, value, utc_now_iso()),
+        )
+        self._conn.commit()
+
+    # ── Raw Items ─────────────────────────────────────────────────────────────
+
+    def upsert_raw_items(self, items: list[RawItem]) -> int:
+        """Insert deduplicated raw items. Returns count of newly inserted rows."""
+        inserted = 0
+        cur = self._conn.cursor()
+        for item in items:
+            clean_url = canonicalize_url(item.canonical_url)
+            if clean_url:
+                dup = cur.execute(
+                    "SELECT 1 FROM raw_items WHERE canonical_url = ? LIMIT 1",
+                    (clean_url,),
+                ).fetchone()
+                if dup:
+                    continue
+            try:
+                cur.execute(
+                    """
+                    INSERT OR IGNORE INTO raw_items (
+                        source, external_id, canonical_url, author_handle, author_name,
+                        published_at, text, quoted_text, engagement_json, metadata_json,
+                        is_vip, ingested_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item.source,
+                        item.external_id,
+                        clean_url,
+                        item.author_handle,
+                        item.author_name,
+                        item.published_at,
+                        item.text,
+                        item.quoted_text,
+                        json.dumps(item.engagement),
+                        json.dumps(item.metadata),
+                        1 if item.is_vip else 0,
+                        item.ingested_at,
+                    ),
+                )
+                if cur.rowcount > 0:
+                    inserted += 1
+            except sqlite3.Error:
+                continue
+        self._conn.commit()
+        return inserted
+
+    def get_untriaged_items(self, limit: int = 40) -> list[RawItem]:
+        rows = self._conn.execute(
+            """
+            SELECT r.*
+            FROM raw_items r
+            LEFT JOIN item_analysis a ON a.item_id = r.id
+            WHERE a.item_id IS NULL
+            ORDER BY r.ingested_at ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [self._row_to_raw_item(r) for r in rows]
+
+    def get_raw_item(self, item_id: int) -> RawItem | None:
+        row = self._conn.execute("SELECT * FROM raw_items WHERE id = ?", (item_id,)).fetchone()
+        return self._row_to_raw_item(row) if row else None
+
+    def get_cluster_items(self, cluster_id: int) -> list[tuple[RawItem, ItemAnalysis]]:
+        rows = self._conn.execute(
+            """
+            SELECT r.*, a.topic, a.importance_score, a.breaking_score, a.novelty_score,
+                   a.one_line_summary, a.why_it_matters, a.insider_quote, a.event_label,
+                   a.cluster_id
+            FROM raw_items r
+            JOIN item_analysis a ON a.item_id = r.id
+            WHERE a.cluster_id = ?
+            ORDER BY r.is_vip DESC, a.importance_score DESC, r.published_at DESC
+            """,
+            (cluster_id,),
+        ).fetchall()
+        results: list[tuple[RawItem, ItemAnalysis]] = []
+        for row in rows:
+            raw = self._row_to_raw_item(row)
+            analysis = ItemAnalysis(
+                item_id=row["id"],
+                topic=row["topic"],
+                importance_score=row["importance_score"],
+                breaking_score=row["breaking_score"],
+                novelty_score=row["novelty_score"],
+                one_line_summary=row["one_line_summary"],
+                why_it_matters=row["why_it_matters"],
+                insider_quote=row["insider_quote"],
+                event_label=row["event_label"],
+                cluster_id=row["cluster_id"],
+            )
+            results.append((raw, analysis))
+        return results
+
+    def search_items_fts(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        safe_q = " ".join(
+            f'"{tok}"' for tok in query.replace('"', " ").split() if tok.strip()
+        )
+        if not safe_q:
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT r.id, r.source, r.author_handle, r.published_at, r.canonical_url,
+                   r.text, a.topic, a.importance_score, a.one_line_summary
+            FROM raw_items_fts f
+            JOIN raw_items r ON r.id = f.rowid
+            LEFT JOIN item_analysis a ON a.item_id = r.id
+            WHERE raw_items_fts MATCH ?
+            ORDER BY bm25(raw_items_fts), r.published_at DESC
+            LIMIT ?
+            """,
+            (safe_q, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ── Triage & Story Clusters ───────────────────────────────────────────────
+
+    def find_matching_cluster(
+        self,
+        embedding: list[float] | None,
+        topic: str,
+        event_label: str = "",
+        window_hours: int = 36,
+        similarity_threshold: float = 0.80,
+    ) -> StoryCluster | None:
+        cutoff = (datetime.now(UTC) - timedelta(hours=window_hours)).isoformat()
+        rows = self._conn.execute(
+            """
+            SELECT * FROM story_clusters
+            WHERE updated_at >= ?
+            ORDER BY updated_at DESC
+            LIMIT 250
+            """,
+            (cutoff,),
+        ).fetchall()
+
+        norm_label = event_label.strip().lower()
+        best_cluster: StoryCluster | None = None
+        best_sim = similarity_threshold
+
+        for row in rows:
+            cluster = self._row_to_cluster(row)
+            if norm_label and cluster.headline.strip().lower() == norm_label:
+                return cluster
+            if embedding and cluster.centroid:
+                sim = cosine_similarity(embedding, cluster.centroid)
+                # Slightly stricter threshold across different topics
+                eff_threshold = similarity_threshold if cluster.topic == topic else similarity_threshold + 0.05
+                if sim >= eff_threshold and sim > best_sim:
+                    best_sim = sim
+                    best_cluster = cluster
+
+        return best_cluster
+
+    def save_analysis_and_cluster(
+        self,
+        raw_item: RawItem,
+        analysis: ItemAnalysis,
+        topic_weight: float = 1.0,
+        similarity_threshold: float = 0.80,
+    ) -> int | None:
+        """Persist ItemAnalysis and attach non-noise items to a StoryCluster."""
+        cluster_id: int | None = None
+        now_iso = utc_now_iso()
+
+        if analysis.topic != "noise":
+            existing = self.find_matching_cluster(
+                embedding=analysis.embedding,
+                topic=analysis.topic,
+                event_label=analysis.event_label,
+                similarity_threshold=similarity_threshold,
+            )
+            vip_bonus = 1.2 if raw_item.is_vip else 0.0
+            base_score = analysis.importance_score * topic_weight + vip_bonus
+
+            if existing:
+                cluster_id = existing.id
+                new_centroid = (
+                    blend_centroid(existing.centroid, analysis.embedding, existing.source_count)
+                    if analysis.embedding
+                    else existing.centroid
+                )
+                # Count distinct authors including the new item
+                author_rows = self._conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT COALESCE(NULLIF(r.author_handle, ''), r.source))
+                    FROM item_analysis a
+                    JOIN raw_items r ON r.id = a.item_id
+                    WHERE a.cluster_id = ?
+                    """,
+                    (cluster_id,),
+                ).fetchone()
+                prev_authors = int(author_rows[0]) if author_rows else existing.unique_authors
+                new_count = existing.source_count + 1
+                new_authors = max(prev_authors, 1) + (
+                    0
+                    if self._author_in_cluster(cluster_id, raw_item.author_handle or raw_item.source)
+                    else 1
+                )
+                corroboration_bonus = min(1.5, 0.35 * (new_authors - 1))
+                new_weighted = max(existing.weighted_score, base_score) + corroboration_bonus * 0.25
+                new_max_imp = max(existing.max_importance, analysis.importance_score)
+                new_max_brk = max(existing.max_breaking, analysis.breaking_score)
+                has_vip = 1 if (existing.has_vip_source or raw_item.is_vip) else 0
+
+                self._conn.execute(
+                    """
+                    UPDATE story_clusters
+                    SET max_importance = ?,
+                        max_breaking = ?,
+                        weighted_score = ?,
+                        source_count = ?,
+                        unique_authors = ?,
+                        has_vip_source = ?,
+                        centroid = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_max_imp,
+                        new_max_brk,
+                        new_weighted,
+                        new_count,
+                        new_authors,
+                        has_vip,
+                        pack_embedding(new_centroid) if new_centroid else None,
+                        now_iso,
+                        cluster_id,
+                    ),
+                )
+            else:
+                headline = analysis.event_label.strip() or analysis.one_line_summary[:110]
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO story_clusters (
+                        headline, topic, summary, max_importance, max_breaking,
+                        weighted_score, source_count, unique_authors, has_vip_source,
+                        centroid, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?)
+                    """,
+                    (
+                        headline,
+                        analysis.topic,
+                        analysis.one_line_summary,
+                        analysis.importance_score,
+                        analysis.breaking_score,
+                        base_score,
+                        1 if raw_item.is_vip else 0,
+                        pack_embedding(analysis.embedding) if analysis.embedding else None,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+                cluster_id = int(cur.lastrowid)
+
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO item_analysis (
+                item_id, topic, importance_score, breaking_score, novelty_score,
+                one_line_summary, why_it_matters, insider_quote, event_label,
+                cluster_id, embedding, analyzed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                analysis.item_id,
+                analysis.topic,
+                analysis.importance_score,
+                analysis.breaking_score,
+                analysis.novelty_score,
+                analysis.one_line_summary,
+                analysis.why_it_matters,
+                analysis.insider_quote,
+                analysis.event_label,
+                cluster_id,
+                pack_embedding(analysis.embedding) if analysis.embedding else None,
+                now_iso,
+            ),
+        )
+        self._conn.commit()
+        return cluster_id
+
+    def _author_in_cluster(self, cluster_id: int, author_key: str) -> bool:
+        row = self._conn.execute(
+            """
+            SELECT 1
+            FROM item_analysis a
+            JOIN raw_items r ON r.id = a.item_id
+            WHERE a.cluster_id = ?
+              AND LOWER(COALESCE(NULLIF(r.author_handle, ''), r.source)) = LOWER(?)
+            LIMIT 1
+            """,
+            (cluster_id, author_key),
+        ).fetchone()
+        return row is not None
+
+    def get_breaking_candidates(
+        self,
+        min_score: float,
+        window_minutes: int = 45,
+    ) -> list[StoryCluster]:
+        cutoff = (datetime.now(UTC) - timedelta(minutes=window_minutes)).isoformat()
+        rows = self._conn.execute(
+            """
+            SELECT * FROM story_clusters
+            WHERE alerted_at IS NULL
+              AND updated_at >= ?
+              AND max_breaking >= ?
+              AND topic != 'noise'
+            ORDER BY max_breaking DESC, weighted_score DESC
+            LIMIT 10
+            """,
+            (cutoff, min_score),
+        ).fetchall()
+        return [self._row_to_cluster(r) for r in rows]
+
+    def mark_cluster_alerted(self, cluster_id: int) -> None:
+        self._conn.execute(
+            "UPDATE story_clusters SET alerted_at = ? WHERE id = ?",
+            (utc_now_iso(), cluster_id),
+        )
+        self._conn.commit()
+
+    def get_clusters_for_brief(
+        self,
+        since_hours: int = 16,
+        limit: int = 20,
+        include_already_briefed: bool = False,
+    ) -> list[StoryCluster]:
+        cutoff = (datetime.now(UTC) - timedelta(hours=since_hours)).isoformat()
+        brief_filter = "" if include_already_briefed else "AND last_brief_id IS NULL"
+        rows = self._conn.execute(
+            f"""
+            SELECT * FROM story_clusters
+            WHERE updated_at >= ?
+              AND topic != 'noise'
+              {brief_filter}
+            ORDER BY weighted_score DESC, max_importance DESC, updated_at DESC
+            LIMIT ?
+            """,
+            (cutoff, limit),
+        ).fetchall()
+        return [self._row_to_cluster(r) for r in rows]
+
+    # ── Briefs ────────────────────────────────────────────────────────────────
+
+    def save_brief(
+        self,
+        brief_type: str,
+        content_text: str,
+        items: list[BriefItem],
+    ) -> int:
+        now_iso = utc_now_iso()
+        cur = self._conn.execute(
+            "INSERT INTO briefs(brief_type, created_at, content_text) VALUES (?, ?, ?)",
+            (brief_type, now_iso, content_text),
+        )
+        brief_id = int(cur.lastrowid)
+        for item in items:
+            self._conn.execute(
+                """
+                INSERT INTO brief_items (
+                    brief_id, item_number, cluster_id, topic, headline, summary, urls_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    brief_id,
+                    item.item_number,
+                    item.cluster_id,
+                    item.topic,
+                    item.headline,
+                    item.summary,
+                    json.dumps(item.urls),
+                ),
+            )
+            if item.cluster_id is not None:
+                self._conn.execute(
+                    "UPDATE story_clusters SET last_brief_id = ? WHERE id = ?",
+                    (brief_id, item.cluster_id),
+                )
+        self._conn.commit()
+        return brief_id
+
+    def get_latest_brief(self) -> BriefRecord | None:
+        row = self._conn.execute(
+            "SELECT * FROM briefs ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if not row:
+            return None
+        item_rows = self._conn.execute(
+            "SELECT * FROM brief_items WHERE brief_id = ? ORDER BY item_number ASC",
+            (row["id"],),
+        ).fetchall()
+        items = [
+            BriefItem(
+                item_number=r["item_number"],
+                cluster_id=r["cluster_id"],
+                topic=r["topic"],
+                headline=r["headline"],
+                summary=r["summary"],
+                urls=json.loads(r["urls_json"]),
+            )
+            for r in item_rows
+        ]
+        return BriefRecord(
+            id=row["id"],
+            brief_type=row["brief_type"],
+            created_at=row["created_at"],
+            content_text=row["content_text"],
+            items=items,
+        )
+
+    def get_latest_brief_item(self, item_number: int) -> BriefItem | None:
+        latest = self.get_latest_brief()
+        if not latest:
+            return None
+        for item in latest.items:
+            if item.item_number == item_number:
+                return item
+        return None
+
+    # ── iMessage History & Feedback ───────────────────────────────────────────
+
+    def log_imessage(
+        self,
+        direction: str,
+        handle: str,
+        text: str,
+        interaction_id: str | None = None,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO imessage_history(direction, handle, text, interaction_id, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (direction, handle, text, interaction_id, utc_now_iso()),
+        )
+        self._conn.commit()
+
+    def get_recent_imessages(self, limit: int = 12) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM imessage_history ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    def add_feedback(self, note: str, category: str = "general") -> None:
+        self._conn.execute(
+            "INSERT INTO feedback_events(category, note, created_at) VALUES (?, ?, ?)",
+            (category, note.strip(), utc_now_iso()),
+        )
+        self._conn.commit()
+
+    def get_recent_feedback(self, limit: int = 20) -> list[str]:
+        rows = self._conn.execute(
+            "SELECT note FROM feedback_events ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [r["note"] for r in rows]
+
+    # ── Collector Health ──────────────────────────────────────────────────────
+
+    def record_collector_run(
+        self,
+        collector_name: str,
+        status: str,
+        error_msg: str | None = None,
+    ) -> CollectorHealth:
+        now_iso = utc_now_iso()
+        existing = self.get_collector_health(collector_name)
+        if status == "ok":
+            failures = 0
+            last_success = now_iso
+        else:
+            failures = (existing.consecutive_failures if existing else 0) + 1
+            last_success = existing.last_success_at if existing else None
+
+        self._conn.execute(
+            """
+            INSERT INTO collector_health (
+                collector_name, last_run_at, last_success_at,
+                consecutive_failures, status, last_error
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(collector_name) DO UPDATE SET
+                last_run_at = excluded.last_run_at,
+                last_success_at = excluded.last_success_at,
+                consecutive_failures = excluded.consecutive_failures,
+                status = excluded.status,
+                last_error = excluded.last_error
+            """,
+            (collector_name, now_iso, last_success, failures, status, error_msg),
+        )
+        self._conn.commit()
+        return self.get_collector_health(collector_name)  # type: ignore[return-value]
+
+    def get_collector_health(self, collector_name: str) -> CollectorHealth | None:
+        row = self._conn.execute(
+            "SELECT * FROM collector_health WHERE collector_name = ?",
+            (collector_name,),
+        ).fetchone()
+        return self._row_to_health(row) if row else None
+
+    def get_all_collector_health(self) -> list[CollectorHealth]:
+        rows = self._conn.execute(
+            "SELECT * FROM collector_health ORDER BY collector_name ASC"
+        ).fetchall()
+        return [self._row_to_health(r) for r in rows]
+
+    def get_stats(self) -> dict[str, int]:
+        counts = {}
+        for table in ("raw_items", "item_analysis", "story_clusters", "briefs", "feedback_events"):
+            row = self._conn.execute(f"SELECT COUNT(*) AS c FROM {table}").fetchone()
+            counts[table] = int(row["c"]) if row else 0
+        return counts
+
+    # ── Row helpers ───────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _row_to_raw_item(row: sqlite3.Row) -> RawItem:
+        return RawItem(
+            id=row["id"],
+            source=row["source"],
+            external_id=row["external_id"],
+            canonical_url=row["canonical_url"],
+            author_handle=row["author_handle"],
+            author_name=row["author_name"],
+            published_at=row["published_at"],
+            text=row["text"],
+            quoted_text=row["quoted_text"],
+            engagement=json.loads(row["engagement_json"]),
+            metadata=json.loads(row["metadata_json"]),
+            is_vip=bool(row["is_vip"]),
+            ingested_at=row["ingested_at"],
+        )
+
+    @staticmethod
+    def _row_to_cluster(row: sqlite3.Row) -> StoryCluster:
+        return StoryCluster(
+            id=row["id"],
+            headline=row["headline"],
+            topic=row["topic"],
+            summary=row["summary"],
+            max_importance=row["max_importance"],
+            max_breaking=row["max_breaking"],
+            weighted_score=row["weighted_score"],
+            source_count=row["source_count"],
+            unique_authors=row["unique_authors"],
+            has_vip_source=bool(row["has_vip_source"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            alerted_at=row["alerted_at"],
+            last_brief_id=row["last_brief_id"],
+            centroid=unpack_embedding(row["centroid"]),
+        )
+
+    @staticmethod
+    def _row_to_health(row: sqlite3.Row) -> CollectorHealth:
+        return CollectorHealth(
+            collector_name=row["collector_name"],
+            last_run_at=row["last_run_at"],
+            last_success_at=row["last_success_at"],
+            consecutive_failures=row["consecutive_failures"],
+            status=row["status"],
+            last_error=row["last_error"],
+        )

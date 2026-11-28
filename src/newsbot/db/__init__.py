@@ -1,0 +1,21 @@
+"""SQLite WAL storage layer, FTS5 search, and pure-Python vector utilities."""
+
+from newsbot.db.models import (
+    BriefItem,
+    BriefRecord,
+    CollectorHealth,
+    ItemAnalysis,
+    RawItem,
+    StoryCluster,
+)
+from newsbot.db.store import NewsBotStore
+
+__all__ = [
+    "BriefItem",
+    "BriefRecord",
+    "CollectorHealth",
+    "ItemAnalysis",
+    "NewsBotStore",
+    "RawItem",
+    "StoryCluster",
+]

@@ -1,0 +1,95 @@
+# NewsBot Configuration Template
+# Run `newsbot setup` to generate your gitignored config/local.yaml interactively.
+
+user:
+  # Your personal phone number (+1XXXXXXXXXX) or Apple ID email that texts NewsBot
+  imessage_handle: "+15551234567"
+  # IANA timezone (e.g., America/New_York, America/Chicago, America/Los_Angeles)
+  timezone: "America/New_York"
+  # Used to prioritize local politics and regional news
+  local_region: "United States"
+  # Free-form interest notes injected into triage and brief synthesis prompts
+  interest_notes: >
+    High priority on frontier AI lab news, researcher commentary, major global and
+    local political developments, and notable breakthroughs in science and math.
+    Skip celebrity gossip, sports betting, clickbait, and repetitive hot takes.
+
+schedule:
+  morning_brief: "07:30"
+  evening_brief: "18:30"
+  quiet_hours_start: "23:00"
+  quiet_hours_end: "07:00"
+  poll_interval_minutes: 15
+  overnight_poll_interval_minutes: 40
+  imessage_poll_seconds: 2
+
+models:
+  triage_model: "gemini-3.8-flash"
+  brief_model: "gemini-3.1-pro-preview"
+  chat_model: "gemini-3.1-pro-preview"
+  embedding_model: "gemini-embedding-001"
+
+breaking:
+  enabled: true
+  min_breaking_score: 8.5
+  vip_min_breaking_score: 8.0
+  emergency_quiet_hours_score: 9.5
+  min_corroborating_sources: 2
+  corroboration_window_minutes: 30
+
+browser:
+  # "chromium" (default on modern macOS) or "firefox" (great fallback for older macOS 12 Intel Mac minis)
+  engine: "chromium"
+  # Optional custom binary path (e.g., /Applications/Firefox.app/Contents/MacOS/firefox)
+  executable_path: null
+  headless: true
+  x_profile_dir: "data/browser_profile/x"
+  ig_profile_dir: "data/browser_profile/instagram"
+
+topics:
+  ai: 1.5
+  global_politics: 1.2
+  local_politics: 1.2
+  science_math: 1.2
+  discovery: 0.8
+
+collectors:
+  x:
+    enabled: true
+    scrape_following: true
+    # Add curated X List URLs like "https://x.com/i/lists/1234567890"
+    list_urls: []
+    max_scrolls: 3
+    # Lowercase handles (without @) whose posts get insider boost & preserved quotes
+    vip_handles: []
+
+  reddit:
+    enabled: true
+    subreddits:
+      - "MachineLearning"
+      - "LocalLLaMA"
+      - "science"
+      - "geopolitics"
+    posts_per_subreddit: 15
+    user_agent: "NewsBot/0.1 (personal read-only aggregator)"
+
+  rss:
+    enabled: true
+    feeds:
+      - name: "arXiv cs.AI"
+        url: "https://rss.arxiv.org/rss/cs.AI"
+        topic_hint: "ai"
+        tier: 2
+      - name: "Quanta Magazine"
+        url: "https://api.quantamagazine.org/feed/"
+        topic_hint: "science_math"
+        tier: 2
+      # Add your local city/state news RSS feeds during `newsbot setup`
+
+imessage:
+  enabled: true
+  chat_db_path: "~/Library/Messages/chat.db"
+  max_bubble_chars: 1500
+  bubble_delay_seconds: 0.6
+  # Set to true on a dev Mac to print outbound messages to stdout instead of calling Messages.app
+  dry_run: false

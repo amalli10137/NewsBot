@@ -37,3 +37,31 @@ An always-on personal news & discovery agent designed to run on a Mac mini and c
 ## Architecture
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system blueprint, data model, Intel Mac mini compatibility notes, and phased implementation plan.
+
+## Quickstart (Phase 1)
+
+```bash
+# 1. Install dependencies with uv
+uv sync
+
+# 2. Interactive setup (writes gitignored .env and config/local.yaml)
+uv run newsbot setup
+
+# 3. Install Playwright browser (use firefox if deploying to an older macOS 12 Mac mini)
+uv run playwright install chromium
+
+# 4. Run preflight checks
+uv run newsbot doctor
+
+# 5. Sign into your dedicated read-only X account once
+uv run newsbot auth x
+
+# 6. Test a live collection + dry-run brief + local terminal chat
+uv run newsbot collect
+uv run newsbot brief --dry-run
+uv run newsbot chat
+
+# 7. Run continuously (or install as a macOS launchd background daemon)
+uv run newsbot run
+uv run newsbot install-launchd
+```
