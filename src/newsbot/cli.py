@@ -19,11 +19,8 @@ from rich.table import Table
 
 from newsbot.config import RssFeedConfig, load_config, save_config
 from newsbot.db.store import NewsBotStore
-from newsbot.imessage.agent import ChatAgent
 from newsbot.imessage.reader import IMessageReader
 from newsbot.main import NewsBotDaemon
-from newsbot.pipeline.llm import GeminiClient
-from newsbot.pipeline.synthesizer import BriefSynthesizer
 from newsbot.utils.browser import open_persistent_browser
 from newsbot.utils.logging import setup_logging
 
@@ -404,15 +401,13 @@ def chat(
     """Interactive terminal chat REPL using the exact same agent & tools as iMessage."""
     setup_logging(level=logging.WARNING)
     cfg = load_config(config_path)
-    store = NewsBotStore(cfg.db_path)
-    llm = GeminiClient(cfg.gemini_api_key or "")
-    synthesizer = BriefSynthesizer(cfg, store, llm)
-    agent = ChatAgent(cfg, store, llm, synthesizer)
+    cfg.imessage.dry_run = True
+    daemon = NewsBotDaemon(cfg)
 
     console.print(
         Panel.fit(
             "[bold cyan]NewsBot Interactive Terminal Chat[/bold cyan]\n"
-            "Type your message (or 'quit' to exit). Try: 'status', 'more on 1', 'add YouTube @3blue1brown', or 'mute IG @spam'."
+            "Just talk naturally — no commands needed (type 'quit' to exit)."
         )
     )
     try:
@@ -425,10 +420,10 @@ def chat(
                 continue
             if user_msg.lower() in ("quit", "exit", ":q"):
                 break
-            reply = asyncio.run(agent.reply(user_msg, sender_handle="terminal"))
+            reply = asyncio.run(daemon.chat_agent.reply(user_msg, sender_handle="terminal"))
             console.print(f"\n[bold cyan]NewsBot>[/bold cyan] {reply}\n")
     finally:
-        store.close()
+        daemon.close()
 
 
 @app.command()

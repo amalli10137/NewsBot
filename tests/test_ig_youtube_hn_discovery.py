@@ -278,6 +278,21 @@ async def test_chat_agent_management_tools(tmp_path: Path) -> None:
         # IG mute persists to config
         res_mute = agent._tool_mute_ig_thread({"target": "@noisy_friend", "muted": True})
         assert "noisy_friend" in res_mute["muted_senders"]
+
+        # Natural-language settings update (schedule, local region, breaking toggle)
+        res_cfg = agent._tool_update_bot_settings(
+            {
+                "morning_brief": "8:15",
+                "quiet_hours_start": "22:30",
+                "local_region": "Atlanta, GA",
+                "breaking_enabled": False,
+            }
+        )
+        assert res_cfg["updated"] is True
+        assert cfg.schedule.morning_brief == "08:15"
+        assert cfg.schedule.quiet_hours_start == "22:30"
+        assert cfg.user.local_region == "Atlanta, GA"
+        assert cfg.breaking.enabled is False
         assert cfg.config_path.exists()
     finally:
         store.close()

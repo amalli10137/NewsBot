@@ -208,7 +208,7 @@ class BriefSynthesizer:
             )
 
         lines.append("")
-        lines.append('Reply with a number to explore further, or tune anytime (e.g. "add YouTube @veritasium", "more philosophy").')
+        lines.append("Just reply naturally if you want to explore any of these or add new creators and topics.")
         return "\n".join(lines), brief_items
 
     def _serialize_cluster(self, cluster: StoryCluster) -> dict:
@@ -296,5 +296,5 @@ class BriefSynthesizer:
                 counter += 1
 
         lines.append("")
-        lines.append('Reply with a number to go deeper (e.g. "more on 2"), "links 1 3", or feedback ("less like 4").')
+        lines.append("Just text me if you want to dig into any of these, grab links, or tweak what I track.")
         return "\n".join(lines), brief_items

@@ -52,7 +52,14 @@ class NewsBotDaemon:
             cfg.user.imessage_handle,
             self.store,
         )
-        self.chat_agent = ChatAgent(cfg, self.store, self.llm, self.synthesizer)
+        self.chat_agent = ChatAgent(
+            cfg,
+            self.store,
+            self.llm,
+            self.synthesizer,
+            on_collect_now=lambda: self.run_collect_and_triage_once(send_breaking=False),
+            on_check_ig_now=self.run_ig_dm_relay_once,
+        )
         self.collectors: list[BaseCollector] = self._build_collectors()
         self.ig_collector = InstagramDmCollector(cfg.collectors.instagram_dm, cfg.browser)
         self._stop_event = asyncio.Event()

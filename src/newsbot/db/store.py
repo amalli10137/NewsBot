@@ -672,33 +672,41 @@ class NewsBotStore:
         return brief_id
 
     def get_latest_brief(self) -> BriefRecord | None:
-        row = self._conn.execute(
-            "SELECT * FROM briefs ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        if not row:
-            return None
-        item_rows = self._conn.execute(
-            "SELECT * FROM brief_items WHERE brief_id = ? ORDER BY item_number ASC",
-            (row["id"],),
+        briefs = self.get_recent_briefs(limit=1)
+        return briefs[0] if briefs else None
+
+    def get_recent_briefs(self, limit: int = 3) -> list[BriefRecord]:
+        rows = self._conn.execute(
+            "SELECT * FROM briefs ORDER BY id DESC LIMIT ?",
+            (limit,),
         ).fetchall()
-        items = [
-            BriefItem(
-                item_number=r["item_number"],
-                cluster_id=r["cluster_id"],
-                topic=r["topic"],
-                headline=r["headline"],
-                summary=r["summary"],
-                urls=json.loads(r["urls_json"]),
+        out: list[BriefRecord] = []
+        for row in rows:
+            item_rows = self._conn.execute(
+                "SELECT * FROM brief_items WHERE brief_id = ? ORDER BY item_number ASC",
+                (row["id"],),
+            ).fetchall()
+            items = [
+                BriefItem(
+                    item_number=r["item_number"],
+                    cluster_id=r["cluster_id"],
+                    topic=r["topic"],
+                    headline=r["headline"],
+                    summary=r["summary"],
+                    urls=json.loads(r["urls_json"]),
+                )
+                for r in item_rows
+            ]
+            out.append(
+                BriefRecord(
+                    id=row["id"],
+                    brief_type=row["brief_type"],
+                    created_at=row["created_at"],
+                    content_text=row["content_text"],
+                    items=items,
+                )
             )
-            for r in item_rows
-        ]
-        return BriefRecord(
-            id=row["id"],
-            brief_type=row["brief_type"],
-            created_at=row["created_at"],
-            content_text=row["content_text"],
-            items=items,
-        )
+        return out
 
     def get_latest_brief_item(self, item_number: int) -> BriefItem | None:
         latest = self.get_latest_brief()
