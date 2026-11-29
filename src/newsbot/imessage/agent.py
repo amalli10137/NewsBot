@@ -733,6 +733,7 @@ class ChatAgent:
                 system_instruction=system_instruction,
                 tools=self._tool_definitions(),
                 tool_handlers=self._tool_handlers(),
+                thinking_level=self.cfg.models.chat_thinking_level,
                 previous_interaction_id=prev_id,
             )
         except Exception as exc:
@@ -744,6 +745,7 @@ class ChatAgent:
                     system_instruction=system_instruction,
                     tools=self._tool_definitions(),
                     tool_handlers=self._tool_handlers(),
+                    thinking_level=self.cfg.models.chat_thinking_level,
                     previous_interaction_id=None,
                 )
             else:

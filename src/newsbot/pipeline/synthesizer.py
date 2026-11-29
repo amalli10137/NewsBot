@@ -110,6 +110,7 @@ class BriefSynthesizer:
             prompt=prompt,
             schema_model=SynthesizedBriefSchema,
             system_instruction=SYNTH_SYSTEM_PROMPT,
+            thinking_level=self.cfg.models.brief_thinking_level,
         )
 
         if not synth.items:
@@ -155,6 +156,7 @@ class BriefSynthesizer:
             prompt=prompt,
             schema_model=SynthesizedBriefSchema,
             system_instruction=DISCOVERY_SYSTEM_PROMPT,
+            thinking_level=self.cfg.models.brief_thinking_level,
         )
         if not synth.items:
             return None

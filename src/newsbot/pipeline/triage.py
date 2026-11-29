@@ -131,6 +131,7 @@ class TriageEngine:
             prompt=prompt,
             schema_model=TriageBatchSchema,
             system_instruction=TRIAGE_SYSTEM_PROMPT,
+            thinking_level=self.cfg.models.triage_thinking_level,
         )
 
         by_id = {it.id: it for it in items if it.id is not None}

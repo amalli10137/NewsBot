@@ -36,22 +36,28 @@ class UserConfig(BaseModel):
         return ZoneInfo(self.timezone)
 
 
+ThinkingLevel = Literal["minimal", "low", "medium", "high", "xhigh"]
+
+
 class ScheduleConfig(BaseModel):
     morning_brief: str = "07:30"
     evening_brief: str = "18:30"
     discovery_brief: str = "12:30"
     quiet_hours_start: str = "23:00"
     quiet_hours_end: str = "07:00"
-    poll_interval_minutes: int = Field(default=15, ge=2, le=180)
-    overnight_poll_interval_minutes: int = Field(default=40, ge=5, le=240)
+    poll_interval_minutes: int = Field(default=20, ge=2, le=180)
+    overnight_poll_interval_minutes: int = Field(default=45, ge=5, le=240)
     ig_poll_interval_minutes: int = Field(default=6, ge=2, le=120)
     imessage_poll_seconds: float = Field(default=2.0, ge=0.5, le=30.0)
 
 
 class ModelsConfig(BaseModel):
-    triage_model: str = "gemini-3.8-flash"
-    brief_model: str = "gemini-3.1-pro-preview"
-    chat_model: str = "gemini-3.1-pro-preview"
+    triage_model: str = "gemini-4-hydrogen"
+    triage_thinking_level: ThinkingLevel = "low"
+    brief_model: str = "gemini-4-hydrogen"
+    brief_thinking_level: ThinkingLevel = "medium"
+    chat_model: str = "gemini-4-hydrogen"
+    chat_thinking_level: ThinkingLevel = "medium"
     embedding_model: str = "gemini-embedding-001"
 
 

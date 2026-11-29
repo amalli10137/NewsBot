@@ -43,6 +43,7 @@ class GeminiClient:
         prompt: str,
         schema_model: type[T],
         system_instruction: str | None = None,
+        thinking_level: str | None = None,
     ) -> T:
         """Generate structured JSON validated against a Pydantic schema."""
         kwargs: dict[str, Any] = {
@@ -54,6 +55,8 @@ class GeminiClient:
         }
         if system_instruction:
             kwargs["system_instruction"] = system_instruction
+        if thinking_level:
+            kwargs["generation_config"] = {"thinking_level": thinking_level}
 
         interaction = await self._client.aio.interactions.create(**kwargs)
         raw_text = _strip_json_fences(interaction.output_text or "")
@@ -65,6 +68,7 @@ class GeminiClient:
         model: str,
         prompt: str,
         system_instruction: str | None = None,
+        thinking_level: str | None = None,
         store: bool = False,
         previous_interaction_id: str | None = None,
     ) -> tuple[str, str | None]:
@@ -76,6 +80,8 @@ class GeminiClient:
         }
         if system_instruction:
             kwargs["system_instruction"] = system_instruction
+        if thinking_level:
+            kwargs["generation_config"] = {"thinking_level": thinking_level}
         if previous_interaction_id and store:
             kwargs["previous_interaction_id"] = previous_interaction_id
 
@@ -105,6 +111,7 @@ class GeminiClient:
         system_instruction: str,
         tools: list[dict[str, Any]],
         tool_handlers: dict[str, ToolHandler],
+        thinking_level: str | None = None,
         previous_interaction_id: str | None = None,
         max_rounds: int = 6,
     ) -> tuple[str, str | None]:
@@ -120,6 +127,8 @@ class GeminiClient:
                 "tools": tools,
                 "store": True,
             }
+            if thinking_level:
+                kwargs["generation_config"] = {"thinking_level": thinking_level}
             if prev_id:
                 kwargs["previous_interaction_id"] = prev_id
 

@@ -24,15 +24,19 @@ schedule:
   discovery_brief: "12:30"
   quiet_hours_start: "23:00"
   quiet_hours_end: "07:00"
-  poll_interval_minutes: 15
-  overnight_poll_interval_minutes: 40
+  poll_interval_minutes: 20
+  overnight_poll_interval_minutes: 45
   ig_poll_interval_minutes: 6
   imessage_poll_seconds: 2
 
 models:
-  triage_model: "gemini-3.8-flash"
-  brief_model: "gemini-3.1-pro-preview"
-  chat_model: "gemini-3.1-pro-preview"
+  # Gemini 4 element generation defaults (swap any stage to gemini-4-neon anytime)
+  triage_model: "gemini-4-hydrogen"
+  triage_thinking_level: "low"
+  brief_model: "gemini-4-hydrogen"
+  brief_thinking_level: "medium"
+  chat_model: "gemini-4-hydrogen"
+  chat_thinking_level: "medium"
   embedding_model: "gemini-embedding-001"
 
 breaking:

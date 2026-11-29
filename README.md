@@ -7,8 +7,8 @@ An always-on personal news, Instagram DM relay, and curiosity discovery agent bu
 - **Core News & Breaking Alerts (Phase 1)**:
   - **X / Twitter** (ephemeral Playwright persistent profile with GraphQL timeline interception for chronological Following & curated Lists, VIP insider quotes, and session-expiry alerts).
   - **Reddit & RSS/Atom** (curated subreddits + local politics, arXiv, science & math feeds).
-  - **Gemini Flash** batch triage & pure-Python embedding StoryCluster deduplication + **Breaking-News Gate** (VIP overrides, corroboration checks, quiet-hours protection).
-  - **Gemini Pro** numbered Morning & Evening iMessage briefs (`[1]..[N]`) + two-way native macOS iMessage chat (`"more on 2"`, `"links 1 3"`, `"less like 4"`, archive search, live source management).
+  - **Gemini 4 Hydrogen** (`low` thinking) batch triage & pure-Python embedding StoryCluster deduplication + **Breaking-News Gate** (VIP overrides, corroboration checks, quiet-hours protection).
+  - **Gemini 4 Hydrogen** (`medium` thinking, easily swappable to `gemini-4-neon`) numbered Morning & Evening iMessage briefs + natural two-way native macOS iMessage chat (ask follow-ups, request links, search the archive, tweak schedules, or tune sources in plain English).
 - **Read-Only Instagram DM Relay (Phase 2)**:
   - Serialized ephemeral Playwright inbox polling (`direct_v2/inbox`) **without clicking into threads** (zero "Seen" receipts).
   - Deduplicated iMessage relay bubbles with group-chat filtering and one-text muting (`"mute IG @handle"`).
