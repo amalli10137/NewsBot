@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -14,6 +15,23 @@ logger = logging.getLogger("newsbot.llm")
 
 T = TypeVar("T", bound=BaseModel)
 ToolHandler = Callable[[dict[str, Any]], Awaitable[Any] | Any]
+
+TRANSIENT_ERROR_MARKERS = (
+    "429",
+    "500",
+    "502",
+    "503",
+    "504",
+    "unavailable",
+    "resource_exhausted",
+    "timeout",
+    "connection",
+)
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(marker in msg for marker in TRANSIENT_ERROR_MARKERS)
 
 
 def _strip_json_fences(raw: str) -> str:
@@ -35,6 +53,25 @@ class GeminiClient:
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required. Run `newsbot setup` or set it in .env.")
         self._client = genai.Client(api_key=api_key)
+
+    async def _create_interaction_with_retry(self, kwargs: dict[str, Any], max_attempts: int = 3) -> Any:
+        delay = 1.5
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return await self._client.aio.interactions.create(**kwargs)
+            except Exception as exc:
+                if attempt >= max_attempts or not _is_transient_error(exc):
+                    raise
+                logger.warning(
+                    "Transient Gemini API error (attempt %d/%d): %s — retrying in %.1fs",
+                    attempt,
+                    max_attempts,
+                    exc,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                delay *= 2.0
+        raise RuntimeError("Unreachable retry state")
 
     async def generate_json(
         self,
@@ -58,7 +95,7 @@ class GeminiClient:
         if thinking_level:
             kwargs["generation_config"] = {"thinking_level": thinking_level}
 
-        interaction = await self._client.aio.interactions.create(**kwargs)
+        interaction = await self._create_interaction_with_retry(kwargs)
         raw_text = _strip_json_fences(interaction.output_text or "")
         return schema_model.model_validate_json(raw_text)
 
@@ -85,7 +122,7 @@ class GeminiClient:
         if previous_interaction_id and store:
             kwargs["previous_interaction_id"] = previous_interaction_id
 
-        interaction = await self._client.aio.interactions.create(**kwargs)
+        interaction = await self._create_interaction_with_retry(kwargs)
         return (interaction.output_text or "").strip(), getattr(interaction, "id", None)
 
     async def embed_texts(self, *, model: str, texts: list[str]) -> list[list[float]]:
@@ -132,7 +169,7 @@ class GeminiClient:
             if prev_id:
                 kwargs["previous_interaction_id"] = prev_id
 
-            interaction = await self._client.aio.interactions.create(**kwargs)
+            interaction = await self._create_interaction_with_retry(kwargs)
             prev_id = getattr(interaction, "id", prev_id)
 
             steps = getattr(interaction, "steps", None) or []

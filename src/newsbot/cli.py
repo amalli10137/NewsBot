@@ -21,7 +21,7 @@ from newsbot.config import RssFeedConfig, load_config, save_config
 from newsbot.db.store import NewsBotStore
 from newsbot.imessage.reader import IMessageReader
 from newsbot.main import NewsBotDaemon
-from newsbot.utils.browser import open_persistent_browser
+from newsbot.utils.browser import ensure_playwright_node_compat, open_persistent_browser
 from newsbot.utils.logging import setup_logging
 
 app = typer.Typer(
@@ -237,12 +237,26 @@ def doctor(
     pw_ok = False
     pw_msg = ""
     try:
-        import playwright  # noqa: F401
+        ensure_playwright_node_compat()
+        from playwright._impl._driver import compute_driver_executable
 
-        pw_ok = True
-        pw_msg = f"engine={cfg.browser.engine}, x_profile={cfg.browser.x_profile_dir}"
-        if cfg.browser.executable_path:
-            pw_msg += f", exec={cfg.browser.executable_path}"
+        node_bin, _ = compute_driver_executable()
+        proc = subprocess.run(
+            [node_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            pw_ok = True
+            node_ver = proc.stdout.strip()
+            pw_msg = f"engine={cfg.browser.engine}, node={node_ver} ({node_bin})"
+            if cfg.browser.executable_path:
+                pw_msg += f", exec={cfg.browser.executable_path}"
+        else:
+            err = (proc.stderr or proc.stdout).strip().splitlines()[:2]
+            pw_msg = f"Node driver crashed ({' | '.join(err)}). On macOS 12 install Node 20 into data/node."
     except Exception as exc:
         pw_msg = str(exc)
     table.add_row("Playwright", "[green]OK[/green]" if pw_ok else "[red]FAIL[/red]", pw_msg)

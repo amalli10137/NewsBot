@@ -32,18 +32,16 @@ cd NewsBot
 uv sync
 ```
 
-### Browser Engine Note for 2014/2015 Intel Mac Minis (macOS 12 Monterey)
-Recent Chromium builds dropped macOS 12 support. If you are on **macOS 12 Monterey**:
-- Choose **`firefox`** when `newsbot setup` asks for the Playwright browser engine, then run:
-  ```bash
-  uv run playwright install firefox
-  ```
-- If Playwright's bundled Firefox also complains about macOS 12, install **Firefox ESR** into `/Applications/Firefox.app` and set in `config/local.yaml`:
-  ```yaml
-  browser:
-    engine: "firefox"
-    executable_path: "/Applications/Firefox.app/Contents/MacOS/firefox"
-  ```
+### Browser Engine & Node 20 Note for 2014/2015 Intel Mac Minis (macOS 12 Monterey)
+Recent Playwright builds bundle Node 22/24 compiled against macOS 13.5+ (`__libcpp_verbose_abort`), and recent Chromium builds dropped macOS 12 support. If you are on **macOS 12 Monterey**:
+1. Download an official macOS-12-compatible **Node 20** runtime into `data/node` (NewsBot detects it automatically, including under `launchd`):
+   ```bash
+   mkdir -p data/node && curl -fsSL https://nodejs.org/dist/v20.19.6/node-v20.19.6-darwin-x64.tar.gz | tar -xz --strip-components=1 -C data/node
+   ```
+2. Choose **`firefox`** during `newsbot setup`, then install Firefox using that Node 20 runtime:
+   ```bash
+   PLAYWRIGHT_NODEJS_PATH="$PWD/data/node/bin/node" uv run playwright install firefox
+   ```
 On **macOS 13+ Ventura / Sonoma / Sequoia / Tahoe**, `chromium` works out of the box:
 ```bash
 uv run playwright install chromium

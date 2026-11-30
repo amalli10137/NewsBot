@@ -294,8 +294,9 @@ class XPlaywrightCollector(BaseCollector):
         max_scrolls: int = 3,
     ) -> list[RawItem]:
         captured_payloads: list[Any] = []
+        pending_tasks: set[asyncio.Task[None]] = set()
 
-        async def _on_response(response: Any) -> None:
+        async def _handle_response(response: Any) -> None:
             try:
                 resp_url = response.url
                 if "/i/api/graphql/" not in resp_url:
@@ -307,6 +308,11 @@ class XPlaywrightCollector(BaseCollector):
                     captured_payloads.append(data)
             except Exception:
                 return
+
+        def _on_response(response: Any) -> None:
+            task = asyncio.create_task(_handle_response(response))
+            pending_tasks.add(task)
+            task.add_done_callback(pending_tasks.discard)
 
         page.on("response", _on_response)
         try:
@@ -332,6 +338,10 @@ class XPlaywrightCollector(BaseCollector):
                 scroll_px = random.randint(900, 1500)
                 await page.mouse.wheel(0, scroll_px)
                 await asyncio.sleep(random.uniform(2.0, 3.8))
+
+            # Drain any in-flight response.json() reads before removing listener/closing page
+            if pending_tasks:
+                await asyncio.gather(*list(pending_tasks), return_exceptions=True)
 
             items: dict[str, RawItem] = {}
             for payload in captured_payloads:

@@ -220,8 +220,9 @@ class InstagramDmCollector:
             self.browser_cfg.ig_profile_dir,
         ) as context:
             page = context.pages[0] if context.pages else await context.new_page()
+            pending_tasks: set[asyncio.Task[None]] = set()
 
-            async def _on_response(response: Any) -> None:
+            async def _handle_response(response: Any) -> None:
                 try:
                     url = response.url
                     if "direct_v2/inbox" not in url and "direct_v2/pending_inbox" not in url:
@@ -232,6 +233,11 @@ class InstagramDmCollector:
                             captured_payloads.append(data)
                 except Exception:
                     return
+
+            def _on_response(response: Any) -> None:
+                task = asyncio.create_task(_handle_response(response))
+                pending_tasks.add(task)
+                task.add_done_callback(pending_tasks.discard)
 
             page.on("response", _on_response)
             try:
@@ -255,6 +261,9 @@ class InstagramDmCollector:
                         await asyncio.sleep(1.0)
                 except Exception:
                     pass
+
+                if pending_tasks:
+                    await asyncio.gather(*list(pending_tasks), return_exceptions=True)
 
                 messages_by_key: dict[tuple[str, str], InstagramDmMessage] = {}
                 for payload in captured_payloads:
