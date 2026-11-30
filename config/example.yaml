@@ -77,6 +77,10 @@ collectors:
     max_scrolls: 3
     # Lowercase handles (without @) whose posts get insider boost & preserved quotes
     vip_handles: []
+    # Autonomously discover high-signal X accounts you'd like reading (read-only profile rotation)
+    auto_discover_accounts: true
+    max_auto_watched_accounts: 20
+    profiles_per_cycle: 4
 
   instagram_dm:
     # Enable after running `newsbot auth ig`

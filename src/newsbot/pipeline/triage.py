@@ -175,6 +175,12 @@ class TriageEngine:
                 analysis=analysis,
                 topic_weight=topic_weight,
             )
+            if raw_item.source == "x" and raw_item.author_handle:
+                self.store.record_watched_account_signal(
+                    raw_item.author_handle,
+                    importance_score=r.importance_score,
+                    novelty_score=r.novelty_score,
+                )
 
         logger.info(
             "Triaged %d items (%d non-noise)",

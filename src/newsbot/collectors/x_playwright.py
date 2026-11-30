@@ -141,11 +141,13 @@ def extract_tweets_from_graphql(
 
         handle, name = _extract_author(node)
         quoted_text = ""
+        quoted_author_handle = ""
         quoted_node = _unwrap_tweet_result(
             node.get("quoted_status_result", {}).get("result") or {}
         )
         if quoted_node:
             q_handle, _ = _extract_author(quoted_node)
+            quoted_author_handle = q_handle
             q_body = _extract_tweet_text(quoted_node)
             if q_body:
                 quoted_text = f"@{q_handle}: {q_body}" if q_handle else q_body
@@ -181,6 +183,7 @@ def extract_tweets_from_graphql(
             metadata={
                 "origin": origin_label,
                 "retweeted_by": retweeted_by,
+                "quoted_author_handle": quoted_author_handle,
                 "conversation_id": legacy.get("conversation_id_str", ""),
             },
             is_vip=is_vip,
@@ -191,19 +194,31 @@ def extract_tweets_from_graphql(
 
 
 class XPlaywrightCollector(BaseCollector):
-    """Scrapes X chronological Following feed and curated Lists via persistent Playwright."""
+    """Scrapes X chronological Following feed, Lists, and rotating watched accounts via Playwright."""
 
     name = "x"
 
-    def __init__(self, cfg: XCollectorConfig, browser_cfg: BrowserConfig) -> None:
+    def __init__(
+        self,
+        cfg: XCollectorConfig,
+        browser_cfg: BrowserConfig,
+        store: Any | None = None,
+    ) -> None:
         self.cfg = cfg
         self.browser_cfg = browser_cfg
+        self.store = store
         self._vip_handles = {h.lower() for h in cfg.vip_handles}
 
     async def collect(self) -> list[RawItem]:
         if not self.cfg.enabled:
             return []
-        if not self.cfg.scrape_following and not self.cfg.list_urls:
+
+        due_watched = (
+            self.store.get_due_watched_accounts(limit=self.cfg.profiles_per_cycle)
+            if self.store and self.cfg.profiles_per_cycle > 0
+            else []
+        )
+        if not self.cfg.scrape_following and not self.cfg.list_urls and not due_watched:
             return []
 
         collected: dict[str, RawItem] = {}
@@ -220,6 +235,7 @@ class XPlaywrightCollector(BaseCollector):
                     url="https://x.com/home",
                     origin_label="following",
                     click_following_tab=True,
+                    max_scrolls=self.cfg.max_scrolls,
                 )
                 for it in items:
                     collected[it.external_id] = it
@@ -234,11 +250,38 @@ class XPlaywrightCollector(BaseCollector):
                     url=clean_url,
                     origin_label=f"list_{idx + 1}",
                     click_following_tab=False,
+                    max_scrolls=self.cfg.max_scrolls,
                 )
                 for it in items:
                     collected[it.external_id] = it
 
-        logger.info("X collector gathered %d unique tweets", len(collected))
+            # Read-only round-robin rotation through auto-discovered & user-watched X profiles
+            for acc in due_watched:
+                await asyncio.sleep(random.uniform(2.0, 3.8))
+                try:
+                    items = await self._scrape_page(
+                        page,
+                        url=f"https://x.com/{acc.handle}",
+                        origin_label=f"watched:@{acc.handle}",
+                        click_following_tab=False,
+                        max_scrolls=1,
+                    )
+                    for it in items:
+                        collected[it.external_id] = it
+                    if self.store:
+                        self.store.mark_watched_account_scraped(acc.handle)
+                except AuthExpiredError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Failed reading watched X profile @%s: %s", acc.handle, exc)
+                    if self.store:
+                        self.store.mark_watched_account_scraped(acc.handle)
+
+        logger.info(
+            "X collector gathered %d unique tweets (including %d watched profile(s))",
+            len(collected),
+            len(due_watched),
+        )
         return list(collected.values())
 
     async def _scrape_page(
@@ -248,6 +291,7 @@ class XPlaywrightCollector(BaseCollector):
         url: str,
         origin_label: str,
         click_following_tab: bool,
+        max_scrolls: int = 3,
     ) -> list[RawItem]:
         captured_payloads: list[Any] = []
 
@@ -284,7 +328,7 @@ class XPlaywrightCollector(BaseCollector):
                     logger.debug("Could not click Following tab: %s", exc)
 
             # Gentle human-like scrolling to trigger GraphQL timeline pagination
-            for _ in range(self.cfg.max_scrolls):
+            for _ in range(max_scrolls):
                 scroll_px = random.randint(900, 1500)
                 await page.mouse.wheel(0, scroll_px)
                 await asyncio.sleep(random.uniform(2.0, 3.8))

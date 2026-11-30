@@ -27,11 +27,15 @@ How to communicate:
   - e.g. "Did anyone DM me on insta?" -> call `check_instagram_dms_now` or `list_recent_ig_dms`.
   - e.g. "Go check X right now, did something just drop?" -> call `refresh_feeds_now` then search/summarize.
   - e.g. "Stop forwarding messages from that meme group" -> call `mute_ig_thread`.
+  - e.g. "Find some new AI researchers or biohacking people on X I'd like" -> call `discover_new_x_accounts`.
+  - e.g. "Who have you been reading on X for me?" -> call `list_watched_x_accounts`.
+  - e.g. "Start reading @karpathy" or "Drop @someone" -> call `manage_watched_x_accounts`.
 - You can also answer general follow-up questions about science, math, politics, or AI naturally in conversation.
 - Always ground claims about scraped stories, links, and Instagram DMs in tool results rather than guessing.
 """
 
 AsyncAction = Callable[[], Awaitable[dict[str, Any]]]
+AsyncDiscoverAction = Callable[..., Awaitable[dict[str, Any]]]
 
 
 class ChatAgent:
@@ -46,6 +50,7 @@ class ChatAgent:
         *,
         on_collect_now: AsyncAction | None = None,
         on_check_ig_now: AsyncAction | None = None,
+        on_discover_accounts: AsyncDiscoverAction | None = None,
     ) -> None:
         self.cfg = cfg
         self.store = store
@@ -53,6 +58,7 @@ class ChatAgent:
         self.synthesizer = synthesizer
         self._on_collect_now = on_collect_now
         self._on_check_ig_now = on_check_ig_now
+        self._on_discover_accounts = on_discover_accounts
 
     def _tool_definitions(self) -> list[dict[str, Any]]:
         return [
@@ -209,6 +215,65 @@ class ChatAgent:
                         },
                     },
                     "required": ["action"],
+                },
+            },
+            {
+                "type": "function",
+                "name": "list_watched_x_accounts",
+                "description": "List X accounts NewsBot is passively reading (both auto-discovered voices and user-added accounts), including why each was picked and their signal score.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "include_muted_or_pruned": {
+                            "type": "boolean",
+                            "description": "Include muted/pruned accounts as well (default false).",
+                        }
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "name": "manage_watched_x_accounts",
+                "description": "Add, mute, or remove an X account from NewsBot's read-only watched profile rotation (safe alternative to clicking Follow on X).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["add", "mute", "remove"],
+                        },
+                        "handle": {
+                            "type": "string",
+                            "description": "X handle (with or without @).",
+                        },
+                        "topic": {
+                            "type": "string",
+                            "description": "Optional topic such as ai, global_politics, local_politics, science_math, or discovery.",
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Optional short note on why to watch this account.",
+                        },
+                    },
+                    "required": ["action", "handle"],
+                },
+            },
+            {
+                "type": "function",
+                "name": "discover_new_x_accounts",
+                "description": "Actively search for new high-signal people on X the user would enjoy reading (from organic retweet/quote citations + domain expertise) and add them to read-only rotation.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "topic_focus": {
+                            "type": "string",
+                            "description": "Optional specific topic or angle (e.g. 'frontier AI researchers', 'biohacking', 'Atlanta local politics').",
+                        },
+                        "max_new": {
+                            "type": "integer",
+                            "description": "Maximum number of new accounts to add (default 4, max 8).",
+                        },
+                    },
                 },
             },
             {
@@ -379,6 +444,9 @@ class ChatAgent:
             "update_bot_settings": self._tool_update_bot_settings,
             "record_preference_feedback": self._tool_record_feedback,
             "update_vip_handle": self._tool_update_vip_handle,
+            "list_watched_x_accounts": self._tool_list_watched_x_accounts,
+            "manage_watched_x_accounts": self._tool_manage_watched_x_accounts,
+            "discover_new_x_accounts": self._tool_discover_new_x_accounts,
             "manage_youtube_channels": self._tool_manage_youtube_channels,
             "manage_subreddits": self._tool_manage_subreddits,
             "manage_rss_feeds": self._tool_manage_rss_feeds,
@@ -534,6 +602,58 @@ class ChatAgent:
         self.cfg.collectors.x.vip_handles = vips
         save_config(self.cfg)
         return {"vip_handles": vips, "updated": True}
+
+    def _tool_list_watched_x_accounts(self, args: dict[str, Any]) -> dict[str, Any]:
+        include_all = bool(args.get("include_muted_or_pruned", False))
+        accounts = self.store.list_watched_accounts(status=None if include_all else "watching")
+        return {
+            "count": len(accounts),
+            "accounts": [
+                {
+                    "handle": f"@{a.handle}",
+                    "origin": a.origin,
+                    "status": a.status,
+                    "topic": a.topic,
+                    "reason": a.reason,
+                    "posts_seen": a.posts_seen,
+                    "avg_importance": round(a.avg_importance, 2),
+                }
+                for a in accounts
+            ],
+        }
+
+    def _tool_manage_watched_x_accounts(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action", "")).lower()
+        handle = str(args.get("handle", "")).strip().lstrip("@").lower()
+        if not handle:
+            return {"error": "X handle is required."}
+
+        if action == "add":
+            saved = self.store.upsert_watched_account(
+                handle,
+                origin="user_added",
+                status="watching",
+                reason=str(args.get("reason") or "Requested by user").strip(),
+                topic=str(args.get("topic") or "general").strip(),
+            )
+            return {"added": True, "account": saved.model_dump()}
+
+        if action == "mute":
+            saved = self.store.upsert_watched_account(handle, origin="user_added", status="muted")
+            return {"muted": True, "handle": f"@{saved.handle}"}
+
+        if action == "remove":
+            deleted = self.store.delete_watched_account(handle)
+            return {"removed": deleted, "handle": f"@{handle}"}
+
+        return {"error": f"Unsupported action: {action}"}
+
+    async def _tool_discover_new_x_accounts(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not self._on_discover_accounts:
+            return {"error": "Account discovery engine is only available inside the live daemon."}
+        topic_focus = str(args.get("topic_focus") or "").strip()
+        max_new = min(max(int(args.get("max_new", 4)), 1), 8)
+        return await self._on_discover_accounts(topic_focus=topic_focus, max_new=max_new)
 
     async def _tool_manage_youtube_channels(self, args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action", "list")).lower()

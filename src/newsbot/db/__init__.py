@@ -8,6 +8,7 @@ from newsbot.db.models import (
     ItemAnalysis,
     RawItem,
     StoryCluster,
+    WatchedAccount,
 )
 from newsbot.db.store import NewsBotStore
 
@@ -20,4 +21,5 @@ __all__ = [
     "NewsBotStore",
     "RawItem",
     "StoryCluster",
+    "WatchedAccount",
 ]

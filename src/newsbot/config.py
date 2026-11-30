@@ -90,6 +90,9 @@ class XCollectorConfig(BaseModel):
     list_urls: list[str] = Field(default_factory=list)
     max_scrolls: int = Field(default=3, ge=1, le=15)
     vip_handles: list[str] = Field(default_factory=list)
+    auto_discover_accounts: bool = True
+    max_auto_watched_accounts: int = Field(default=20, ge=0, le=60)
+    profiles_per_cycle: int = Field(default=4, ge=0, le=10)
 
     @field_validator("vip_handles")
     @classmethod

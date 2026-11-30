@@ -17,6 +17,7 @@ from newsbot.db.models import (
     ItemAnalysis,
     RawItem,
     StoryCluster,
+    WatchedAccount,
     utc_now_iso,
 )
 from newsbot.db.vectors import blend_centroid, cosine_similarity, pack_embedding, unpack_embedding
@@ -219,6 +220,21 @@ CREATE TABLE IF NOT EXISTS ig_messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_ig_messages_ts ON ig_messages(timestamp_iso);
+
+CREATE TABLE IF NOT EXISTS watched_accounts (
+    handle TEXT PRIMARY KEY,
+    origin TEXT NOT NULL DEFAULT 'auto_discovered',
+    status TEXT NOT NULL DEFAULT 'watching',
+    reason TEXT NOT NULL DEFAULT '',
+    topic TEXT NOT NULL DEFAULT 'general',
+    posts_seen INTEGER NOT NULL DEFAULT 0,
+    high_signal_posts INTEGER NOT NULL DEFAULT 0,
+    avg_importance REAL NOT NULL DEFAULT 0.0,
+    discovered_at TEXT NOT NULL,
+    last_scraped_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_watched_accounts_status ON watched_accounts(status, last_scraped_at);
 """
 
 
@@ -919,6 +935,226 @@ class NewsBotStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    # ── Autonomous Watched X Accounts ─────────────────────────────────────────
+
+    def upsert_watched_account(
+        self,
+        handle: str,
+        *,
+        origin: str = "auto_discovered",
+        status: str = "watching",
+        reason: str = "",
+        topic: str = "general",
+    ) -> WatchedAccount:
+        clean = handle.strip().lstrip("@").lower()
+        now_iso = utc_now_iso()
+        existing = self.get_watched_account(clean)
+        if existing:
+            # Never auto-re-enable an account the user explicitly muted
+            if origin == "auto_discovered" and existing.status == "muted":
+                return existing
+            new_origin = existing.origin if existing.origin in ("user_added", "vip") and origin == "auto_discovered" else origin
+            self._conn.execute(
+                """
+                UPDATE watched_accounts
+                SET origin = ?, status = ?, reason = COALESCE(NULLIF(?, ''), reason),
+                    topic = COALESCE(NULLIF(?, ''), topic)
+                WHERE handle = ?
+                """,
+                (new_origin, status, reason, topic, clean),
+            )
+        else:
+            self._conn.execute(
+                """
+                INSERT INTO watched_accounts (
+                    handle, origin, status, reason, topic, discovered_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (clean, origin, status, reason, topic, now_iso),
+            )
+        self._conn.commit()
+        return self.get_watched_account(clean)  # type: ignore[return-value]
+
+    def get_watched_account(self, handle: str) -> WatchedAccount | None:
+        clean = handle.strip().lstrip("@").lower()
+        row = self._conn.execute(
+            "SELECT * FROM watched_accounts WHERE handle = ?", (clean,)
+        ).fetchone()
+        return self._row_to_watched_account(row) if row else None
+
+    def list_watched_accounts(self, status: str | None = None) -> list[WatchedAccount]:
+        if status:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM watched_accounts
+                WHERE status = ?
+                ORDER BY origin DESC, avg_importance DESC, discovered_at DESC
+                """,
+                (status,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM watched_accounts ORDER BY status ASC, avg_importance DESC, discovered_at DESC"
+            ).fetchall()
+        return [self._row_to_watched_account(r) for r in rows]
+
+    def get_due_watched_accounts(self, limit: int = 4) -> list[WatchedAccount]:
+        """Return active watched accounts least recently scraped (round-robin rotation)."""
+        if limit <= 0:
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT * FROM watched_accounts
+            WHERE status = 'watching'
+            ORDER BY COALESCE(last_scraped_at, '') ASC, discovered_at ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [self._row_to_watched_account(r) for r in rows]
+
+    def mark_watched_account_scraped(self, handle: str) -> None:
+        clean = handle.strip().lstrip("@").lower()
+        self._conn.execute(
+            "UPDATE watched_accounts SET last_scraped_at = ? WHERE handle = ?",
+            (utc_now_iso(), clean),
+        )
+        self._conn.commit()
+
+    def set_watched_account_status(self, handle: str, status: str) -> bool:
+        clean = handle.strip().lstrip("@").lower()
+        cur = self._conn.execute(
+            "UPDATE watched_accounts SET status = ? WHERE handle = ?",
+            (status, clean),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def delete_watched_account(self, handle: str) -> bool:
+        clean = handle.strip().lstrip("@").lower()
+        cur = self._conn.execute("DELETE FROM watched_accounts WHERE handle = ?", (clean,))
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def record_watched_account_signal(self, handle: str, importance_score: float, novelty_score: float) -> None:
+        """Update rolling signal stats whenever a watched account's post is triaged."""
+        clean = handle.strip().lstrip("@").lower()
+        acc = self.get_watched_account(clean)
+        if not acc:
+            return
+        new_seen = acc.posts_seen + 1
+        is_high = 1 if (importance_score >= 6.5 or novelty_score >= 7.0) else 0
+        new_high = acc.high_signal_posts + is_high
+        new_avg = ((acc.avg_importance * acc.posts_seen) + importance_score) / new_seen
+        self._conn.execute(
+            """
+            UPDATE watched_accounts
+            SET posts_seen = ?, high_signal_posts = ?, avg_importance = ?
+            WHERE handle = ?
+            """,
+            (new_seen, new_high, new_avg, clean),
+        )
+        self._conn.commit()
+
+    def prune_low_signal_auto_accounts(self, min_posts: int = 12, min_avg_importance: float = 4.2) -> list[str]:
+        """Automatically prune auto-discovered accounts whose posts consistently score low."""
+        rows = self._conn.execute(
+            """
+            SELECT handle FROM watched_accounts
+            WHERE origin = 'auto_discovered'
+              AND status = 'watching'
+              AND posts_seen >= ?
+              AND avg_importance < ?
+              AND high_signal_posts <= 1
+            """,
+            (min_posts, min_avg_importance),
+        ).fetchall()
+        pruned = [r["handle"] for r in rows]
+        for h in pruned:
+            self._conn.execute(
+                "UPDATE watched_accounts SET status = 'pruned' WHERE handle = ?", (h,)
+            )
+        if pruned:
+            self._conn.commit()
+        return pruned
+
+    def get_organic_x_candidates(self, days: int = 7, limit: int = 25) -> list[dict[str, Any]]:
+        """Extract frequently endorsed/quoted/high-scoring X handles not yet watched or muted."""
+        cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
+        watched_rows = self._conn.execute("SELECT handle FROM watched_accounts").fetchall()
+        known = {r["handle"].lower() for r in watched_rows}
+
+        rows = self._conn.execute(
+            """
+            SELECT r.author_handle, r.metadata_json, r.text,
+                   a.topic, a.importance_score, a.novelty_score, a.one_line_summary
+            FROM raw_items r
+            JOIN item_analysis a ON a.item_id = r.id
+            WHERE r.source = 'x'
+              AND r.ingested_at >= ?
+              AND a.topic != 'noise'
+              AND (a.importance_score >= 6.5 OR a.novelty_score >= 7.0)
+            ORDER BY a.importance_score DESC
+            LIMIT 200
+            """,
+            (cutoff,),
+        ).fetchall()
+
+        candidates: dict[str, dict[str, Any]] = {}
+
+        def _bump(handle: str, via: str, topic: str, score: float, sample: str) -> None:
+            h = handle.strip().lstrip("@").lower()
+            if not h or h in known or len(h) < 2:
+                return
+            entry = candidates.setdefault(
+                h,
+                {
+                    "handle": h,
+                    "endorsements": 0,
+                    "topics": set(),
+                    "max_score": 0.0,
+                    "via": set(),
+                    "sample_summaries": [],
+                },
+            )
+            entry["endorsements"] += 1
+            entry["topics"].add(topic)
+            entry["max_score"] = max(entry["max_score"], score)
+            entry["via"].add(via)
+            if sample and len(entry["sample_summaries"]) < 2:
+                entry["sample_summaries"].append(sample[:180])
+
+        for r in rows:
+            meta = json.loads(r["metadata_json"] or "{}")
+            score = max(float(r["importance_score"]), float(r["novelty_score"]))
+            summary = str(r["one_line_summary"] or "")
+            topic = str(r["topic"] or "general")
+
+            # If a VIP/followed account retweeted this author, they're a prime candidate
+            if meta.get("retweeted_by") and r["author_handle"]:
+                _bump(r["author_handle"], f"retweeted_by:@{meta['retweeted_by']}", topic, score, summary)
+
+            # Quoted author is another high-signal endorsement
+            if meta.get("quoted_author_handle"):
+                _bump(meta["quoted_author_handle"], "quoted", topic, score, summary)
+
+        ranked = sorted(
+            candidates.values(),
+            key=lambda c: (c["endorsements"], c["max_score"]),
+            reverse=True,
+        )[:limit]
+        return [
+            {
+                "handle": c["handle"],
+                "endorsements": c["endorsements"],
+                "topics": sorted(c["topics"]),
+                "max_score": round(c["max_score"], 1),
+                "via": sorted(c["via"]),
+                "sample_summaries": c["sample_summaries"],
+            }
+            for c in ranked
+        ]
+
     def get_stats(self) -> dict[str, int]:
         counts = {}
         for table in (
@@ -928,6 +1164,7 @@ class NewsBotStore:
             "briefs",
             "feedback_events",
             "ig_messages",
+            "watched_accounts",
         ):
             row = self._conn.execute(f"SELECT COUNT(*) AS c FROM {table}").fetchone()
             counts[table] = int(row["c"]) if row else 0
@@ -982,4 +1219,19 @@ class NewsBotStore:
             consecutive_failures=row["consecutive_failures"],
             status=row["status"],
             last_error=row["last_error"],
+        )
+
+    @staticmethod
+    def _row_to_watched_account(row: sqlite3.Row) -> WatchedAccount:
+        return WatchedAccount(
+            handle=row["handle"],
+            origin=row["origin"],
+            status=row["status"],
+            reason=row["reason"],
+            topic=row["topic"],
+            posts_seen=row["posts_seen"],
+            high_signal_posts=row["high_signal_posts"],
+            avg_importance=row["avg_importance"],
+            discovered_at=row["discovered_at"],
+            last_scraped_at=row["last_scraped_at"],
         )

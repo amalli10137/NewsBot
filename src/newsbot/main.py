@@ -24,6 +24,7 @@ from newsbot.config import NewsBotConfig
 from newsbot.db.store import NewsBotStore
 from newsbot.imessage import ChatAgent, IMessageReader, IMessageSender
 from newsbot.pipeline import (
+    AccountDiscoveryEngine,
     BreakingGate,
     BriefSynthesizer,
     GeminiClient,
@@ -46,6 +47,7 @@ class NewsBotDaemon:
         self.triage = TriageEngine(cfg, self.store, self.llm)
         self.breaking = BreakingGate(cfg, self.store)
         self.synthesizer = BriefSynthesizer(cfg, self.store, self.llm)
+        self.account_discovery = AccountDiscoveryEngine(cfg, self.store, self.llm)
         self.sender = IMessageSender(cfg.imessage, cfg.user.imessage_handle, self.store)
         self.reader = IMessageReader(
             cfg.imessage.resolved_chat_db_path,
@@ -59,6 +61,7 @@ class NewsBotDaemon:
             self.synthesizer,
             on_collect_now=lambda: self.run_collect_and_triage_once(send_breaking=False),
             on_check_ig_now=self.run_ig_dm_relay_once,
+            on_discover_accounts=self.account_discovery.discover_and_prune,
         )
         self.collectors: list[BaseCollector] = self._build_collectors()
         self.ig_collector = InstagramDmCollector(cfg.collectors.instagram_dm, cfg.browser)
@@ -75,7 +78,9 @@ class NewsBotDaemon:
         if self.cfg.collectors.hackernews.enabled:
             cols.append(HackerNewsCollector(self.cfg.collectors.hackernews))
         if self.cfg.collectors.x.enabled:
-            cols.append(XPlaywrightCollector(self.cfg.collectors.x, self.cfg.browser))
+            cols.append(
+                XPlaywrightCollector(self.cfg.collectors.x, self.cfg.browser, store=self.store)
+            )
         return cols
 
     def close(self) -> None:
@@ -337,6 +342,19 @@ class NewsBotDaemon:
                                 brief_type=brief_type, since_hours=lookback_hours
                             )
                             self.store.set_kv(kv_key, today)
+
+                # Run autonomous X account discovery + signal pruning once per day
+                if (
+                    self.cfg.collectors.x.enabled
+                    and self.cfg.collectors.x.auto_discover_accounts
+                    and self.store.get_kv("last_account_discovery_date") != today
+                ):
+                    try:
+                        disc_res = await self.account_discovery.discover_and_prune(max_new=3)
+                        self.store.set_kv("last_account_discovery_date", today)
+                        logger.info("Daily autonomous X account discovery: %s", disc_res)
+                    except Exception:
+                        logger.exception("Daily autonomous account discovery failed")
             except Exception:
                 logger.exception("Error in scheduled briefs loop")
 

@@ -97,3 +97,16 @@ class InstagramDmMessage(BaseModel):
     text: str
     timestamp_iso: str = Field(default_factory=utc_now_iso)
     relayed_at: str | None = None
+
+
+class WatchedAccount(BaseModel):
+    handle: str
+    origin: str = "auto_discovered"  # "auto_discovered", "user_added", "vip"
+    status: str = "watching"  # "watching", "muted", "pruned"
+    reason: str = ""
+    topic: str = "general"
+    posts_seen: int = 0
+    high_signal_posts: int = 0
+    avg_importance: float = 0.0
+    discovered_at: str = Field(default_factory=utc_now_iso)
+    last_scraped_at: str | None = None
