@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -25,6 +26,21 @@ logger = logging.getLogger("newsbot.browser")
 # Global serialization lock: guarantees X and Instagram collectors never run 2 browsers at once.
 BROWSER_LOCK = asyncio.Lock()
 
+LOCAL_NODE_COMPAT_PATH = Path("data/node/bin/node")
+
+
+def ensure_playwright_node_compat() -> str | None:
+    """Use local macOS-12-compatible Node 20 binary if present (avoids libc++ dyld crash on Monterey)."""
+    existing = os.environ.get("PLAYWRIGHT_NODEJS_PATH")
+    if existing:
+        return existing
+    if LOCAL_NODE_COMPAT_PATH.is_file():
+        resolved = str(LOCAL_NODE_COMPAT_PATH.resolve())
+        os.environ["PLAYWRIGHT_NODEJS_PATH"] = resolved
+        logger.debug("Using local Playwright Node.js runtime: %s", resolved)
+        return resolved
+    return None
+
 
 @asynccontextmanager
 async def open_persistent_browser(
@@ -34,6 +50,7 @@ async def open_persistent_browser(
     headless: bool | None = None,
 ) -> AsyncIterator[BrowserContext]:
     """Open a Playwright persistent context under BROWSER_LOCK and close cleanly on exit."""
+    ensure_playwright_node_compat()
     from playwright.async_api import async_playwright
 
     profile_path = Path(profile_dir).expanduser().resolve()
